@@ -8,6 +8,8 @@ import (
 	"log/slog"
 
 	"github.com/google/uuid"
+
+	filesengine "databasus-backend/internal/engines/files"
 )
 
 // Settings are the provider-specific settings of one database. Secrets in settings that a repository
@@ -39,9 +41,44 @@ type Provider interface {
 	Connect(ctx context.Context, settings Settings) (ConnectedDatabase, error)
 	// GetTelemetryFacts reads what the anonymous usage statistics report about a database.
 	GetTelemetryFacts(settings Settings) (TelemetryFacts, error)
+	// IsNeonHost tells whether the configured database host, not the tunnel address, belongs to Neon,
+	// whose compute sleeps while idle and is billed only while awake.
+	IsNeonHost(settings Settings) (bool, error)
 	// GetConnectionSettings decrypts the settings for the code that connects on its own.
 	GetConnectionSettings(databaseID uuid.UUID, settings Settings) (ConnectionSettings, error)
 	GetRepository() SettingsRepository
+}
+
+// FileScanner is the optional capability of a provider whose settings a file scan can preview. Only
+// the scan service asks for it, so no code outside the family switches on the type.
+type FileScanner interface {
+	// NewFileScan decrypts the settings and prepares a scan that has not connected yet.
+	NewFileScan(settings Settings) (*filesengine.Scan, error)
+}
+
+// SlotWalLimiter is the optional capability of a provider whose source keeps WAL for a replication
+// slot, so its max_slot_wal_keep_size bounds the disk a slot left behind can fill. Only the slot WAL
+// limit service asks for it, so no code outside the family switches on the type.
+type SlotWalLimiter interface {
+	CheckSlotWalLimit(ctx context.Context, logger *slog.Logger, settings Settings) (SlotWalLimitCheck, error)
+	// SetSlotWalLimit sets the proposed limit unless the source already has one, and returns the
+	// source's limit with whether this call set it. A refusal is ErrSlotWalLimitNotSettable.
+	SetSlotWalLimit(ctx context.Context, logger *slog.Logger, settings Settings) (SlotWalLimitSet, error)
+}
+
+type SlotWalLimitCheck struct {
+	// LimitBytes is nil when the source has no limit.
+	LimitBytes                    *int64
+	ProposedLimitBytes            int64
+	CanSetLimit                   bool
+	HasOtherSlots                 bool
+	IsOtherSlotAboveProposedLimit bool
+	IsManagedService              bool
+}
+
+type SlotWalLimitSet struct {
+	LimitBytes int64
+	IsChanged  bool
 }
 
 // SettingsMerge names both sides, so a swapped call cannot keep the stored settings over the edit.
@@ -92,8 +129,18 @@ type TelemetryFacts struct {
 // that are not encrypted yet.
 type SettingsRepository interface {
 	Upsert(ctx context.Context, databaseID uuid.UUID, settings Settings) error
+	// UpdateVersion writes the detected version only while the row still holds the recorded one,
+	// and reports whether it did. A type whose version a logical backup does not detect answers
+	// ErrVersionNotDetected.
+	UpdateVersion(ctx context.Context, update VersionUpdate) (bool, error)
 	// ListByDatabaseIDs leaves out the IDs that have no row.
 	ListByDatabaseIDs(ctx context.Context, databaseIDs []uuid.UUID) (map[uuid.UUID]Settings, error)
+}
+
+type VersionUpdate struct {
+	DatabaseID      uuid.UUID
+	RecordedVersion string
+	DetectedVersion string
 }
 
 // CastSettings returns settings as the settings type S of one provider.

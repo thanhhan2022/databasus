@@ -23,6 +23,8 @@ type PhysicalBackupListItem struct {
 	FromWalFilename  *string
 	ToWalFilename    *string
 	WalSegmentsCount *int
+	// LastWalSegmentID is the last segment of a WAL range, which a verification of the range names.
+	LastWalSegmentID *uuid.UUID
 	HasGapBefore     bool
 
 	SizeMb float64
@@ -31,6 +33,10 @@ type PhysicalBackupListItem struct {
 
 	CreatedAt   time.Time
 	CompletedAt *time.Time
+
+	// Copies come in the order of the config's current list, then the others. Only a completed backup and
+	// a WAL range have them.
+	Copies []catalog.ListedCopy
 }
 
 type GetPhysicalBackupsRequest struct {

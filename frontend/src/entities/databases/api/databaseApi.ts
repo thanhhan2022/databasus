@@ -3,7 +3,9 @@ import type { DatabaseCreate } from '@/entities/databases/model/DatabaseCreate';
 import type { DatabaseSettingsTarget } from '@/entities/databases/model/DatabaseSettingsTarget';
 import type { DatabaseTestResult } from '@/entities/databases/model/DatabaseTestResult';
 import type { DatabaseUpdate } from '@/entities/databases/model/DatabaseUpdate';
+import type { FileScan } from '@/entities/databases/model/files/FileScan';
 import type { LimitedUser, LimitedUserCheck } from '@/entities/databases/model/LimitedUser';
+import type { SlotWalLimit, SlotWalLimitCheck } from '@/entities/databases/model/SlotWalLimit';
 import { toDatabaseSettingsRequest } from '@/entities/databases/model/toDatabaseSettingsRequest';
 import { getApiClient, requireData, requireSuccess, type ReadOptions } from '@/shared/api';
 import { collectCursorPages } from '@/shared/lib/collectCursorPages';
@@ -118,6 +120,45 @@ export const databaseApi = {
   async createLimitedUser(target: DatabaseSettingsTarget): Promise<LimitedUser> {
     return requireData(
       await getApiClient().POST('/limited-users', { body: toSettingsTargetRequest(target) }),
+    );
+  },
+
+  async checkSlotWalLimit(target: DatabaseSettingsTarget): Promise<SlotWalLimitCheck> {
+    return requireData(
+      await getApiClient().POST('/slot-wal-limit-checks', {
+        body: toSettingsTargetRequest(target),
+      }),
+    );
+  },
+
+  // A source that already has a limit keeps it, and the answer carries that limit.
+  async setSlotWalLimit(target: DatabaseSettingsTarget): Promise<SlotWalLimit> {
+    return requireData(
+      await getApiClient().POST('/slot-wal-limits', { body: toSettingsTargetRequest(target) }),
+    );
+  },
+
+  // A secret the settings leave empty is taken from the saved database the target names. A
+  // running scan of the same user ends.
+  async startFileScan(target: DatabaseSettingsTarget): Promise<FileScan> {
+    return requireData(
+      await getApiClient().POST('/file-scans', { body: toSettingsTargetRequest(target) }),
+    );
+  },
+
+  async getFileScan(fileScanId: string, options: ReadOptions = {}): Promise<FileScan> {
+    return requireData(
+      await getApiClient(options).GET('/file-scans/{fileScanId}', {
+        params: { path: { fileScanId } },
+      }),
+    );
+  },
+
+  async cancelFileScan(fileScanId: string): Promise<FileScan> {
+    return requireData(
+      await getApiClient().POST('/file-scans/{fileScanId}/cancel', {
+        params: { path: { fileScanId } },
+      }),
     );
   },
 };

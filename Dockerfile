@@ -1,5 +1,5 @@
 # ========= BUILD FRONTEND =========
-FROM --platform=$BUILDPLATFORM docker.io/library/node:24.21.0-alpine@sha256:ebfe2f90462722a7a4de65e91990e97fe0d401c70e0e762c5b53302f905ec1c1 AS frontend-build
+FROM --platform=$BUILDPLATFORM docker.io/library/node:24.22.3-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS frontend-build
 
 WORKDIR /frontend
 
@@ -20,7 +20,7 @@ RUN pnpm build
 
 # ========= BUILD BACKEND =========
 # Backend build stage
-FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.4@sha256:5e8afd493a7124a8586e134d9b532731161d4b9becf9dee5a5956b107426f93d AS backend-build
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS backend-build
 
 # Set working directory
 WORKDIR /app
@@ -49,7 +49,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 
 
 # ========= BUILD VERIFICATION AGENT =========
-FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.4@sha256:5e8afd493a7124a8586e134d9b532731161d4b9becf9dee5a5956b107426f93d AS verification-agent-build
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS verification-agent-build
 
 WORKDIR /app
 
@@ -72,6 +72,28 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     -o /verification-agent-binaries/databasus-verification-agent-linux-arm64 ./cmd/verification-agent
 
 
+# ========= BUILD SQLITE READER =========
+# Databasus delivers the SQLite reader over SSH to the server that holds a SQLite database, so the
+# image carries a build for each architecture that server may have, whatever its own.
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS sqlite-reader-build
+
+WORKDIR /app
+
+COPY backend/ ./
+
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -mod=readonly -trimpath -ldflags "-s -w" \
+    -o /sqlite-reader-binaries/databasus-sqlite-reader-linux-amd64 ./cmd/sqlite-reader
+
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+    go build -mod=readonly -trimpath -ldflags "-s -w" \
+    -o /sqlite-reader-binaries/databasus-sqlite-reader-linux-arm64 ./cmd/sqlite-reader
+
+
 # ========= RUNTIME =========
 # In this final image we ship only what the running app actually needs:
 #   - Build-only tooling (compilers, codegen, key fetchers) stays in the earlier
@@ -79,12 +101,10 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 #   - Anything pulled in for a single build step is purged within the same layer.
 #   - We keep this tight because every extra binary widens the attack surface and
 #     adds another CVE to track.
-FROM docker.io/library/debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3
-
-ARG TARGETARCH
-ENV CONTAINER_ARCH=$TARGETARCH
+FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 # Set production mode for Docker containers
+ENV DATABASUS_INSTALLATION=docker
 ENV ENV_MODE=production
 
 # ========= Install all apt packages in a single layer =========
@@ -150,6 +170,7 @@ WORKDIR /app
 
 # Copy app binary
 COPY --from=backend-build /app/main .
+COPY --from=backend-build /app/api/openapi.yaml .
 
 # Expose the binary as the `databasus` command on PATH (e.g. `databasus healthcheck`)
 RUN ln -s /app/main /usr/local/bin/databasus
@@ -161,6 +182,10 @@ COPY --from=backend-build /app/ui/build ./ui/build
 # at GET /api/v1/system/verification-agent?arch=amd64|arm64
 RUN mkdir -p ./agent-binaries
 COPY --from=verification-agent-build /verification-agent-binaries/* ./agent-binaries/
+
+# The SQLite reader builds Databasus sends over SSH; internal/engines/sqlite names them
+RUN mkdir -p ./sqlite-reader-binaries
+COPY --from=sqlite-reader-build /sqlite-reader-binaries/* ./sqlite-reader-binaries/
 
 # The image carries no .env file. Every setting comes from the operator (-e,
 # compose, k8s) or from the default the backend defines in code, so nothing

@@ -2,6 +2,7 @@ import { CircleX, CloudUpload, Download, ShieldCheck, Trash2 } from 'lucide-reac
 import { useTranslation } from 'react-i18next';
 
 import { DatabaseType } from '@/entities/databases';
+import { useIsDesktop } from '@/entities/users';
 import type { LogicalBackup } from '@/pages/databases/logical-backups/model/logicalBackupContract';
 import { LogicalBackupStatus } from '@/pages/databases/logical-backups/model/LogicalBackupStatus';
 import { RowActionButton } from '@/pages/databases/ui/RowActionButton';
@@ -14,7 +15,15 @@ const DOWNLOAD_TOOLTIP_KEYS: Record<DatabaseType, TranslationKey> = {
   [DatabaseType.MYSQL]: 'backups.logical.list.actions.download.mysql',
   [DatabaseType.MARIADB]: 'backups.logical.list.actions.download.mariadb',
   [DatabaseType.MONGODB]: 'backups.logical.list.actions.download.mongodb',
+  [DatabaseType.SQLITE]: 'backups.logical.list.actions.download.sqlite',
+  [DatabaseType.FILES]: 'backups.logical.list.actions.download.files',
 };
+
+// Databasus does not restore these: the user puts the downloaded file or archive in place.
+const DOWNLOAD_ONLY_TYPES: ReadonlySet<DatabaseType> = new Set([
+  DatabaseType.SQLITE,
+  DatabaseType.FILES,
+]);
 
 export interface LogicalBackupRowActions {
   databaseType: DatabaseType;
@@ -37,10 +46,13 @@ interface Props {
 
 export const LogicalBackupActions = ({ backup, actions }: Props) => {
   const { t } = useTranslation();
+  const isServer = !useIsDesktop();
 
   const { cancellingBackupId, deletingBackupId, downloadingBackupId, verifyingBackupId } = actions;
 
-  if (backup.status === LogicalBackupStatus.IN_PROGRESS && actions.isCanManageDBs) {
+  if (backup.status === LogicalBackupStatus.IN_PROGRESS) {
+    if (!actions.isCanManageDBs) return <div className="flex flex-wrap gap-2" />;
+
     return (
       <div className="flex flex-wrap gap-2">
         <RowActionButton
@@ -55,52 +67,48 @@ export const LogicalBackupActions = ({ backup, actions }: Props) => {
     );
   }
 
-  if (backup.status !== LogicalBackupStatus.COMPLETED)
-    return <div className="flex flex-wrap gap-2" />;
+  const isDeletingThisBackup = deletingBackupId === backup.id;
 
-  if (deletingBackupId === backup.id) {
-    return (
-      <div className="flex flex-wrap gap-2">
-        <RowActionButton
-          title={t('backups.list.actions.deleteBackup')}
-          icon={<Trash2 size={18} />}
-          className="!text-danger"
-          isPending
-          onClick={() => {}}
-        />
-      </div>
-    );
+  const deleteButton = actions.isCanManageDBs && (
+    <RowActionButton
+      title={t('backups.list.actions.deleteBackup')}
+      icon={<Trash2 size={18} />}
+      className="!text-danger"
+      isPending={isDeletingThisBackup}
+      isDisabled={Boolean(deletingBackupId) && !isDeletingThisBackup}
+      onClick={() => actions.onDelete(backup.id)}
+    />
+  );
+
+  if (backup.status !== LogicalBackupStatus.COMPLETED || isDeletingThisBackup) {
+    return <div className="flex flex-wrap gap-2">{deleteButton}</div>;
   }
 
   return (
-    <div className="flex flex-wrap gap-2">
-      {actions.isCanManageDBs && (
-        <RowActionButton
-          title={t('backups.list.actions.deleteBackup')}
-          icon={<Trash2 size={18} />}
-          className="!text-danger"
-          isDisabled={Boolean(deletingBackupId)}
-          onClick={() => actions.onDelete(backup.id)}
-        />
-      )}
+    <div className="flex flex-wrap gap-2" data-backup-id={backup.id}>
+      {deleteButton}
 
-      {actions.isCanManageDBs && actions.databaseType === DatabaseType.POSTGRES_LOGICAL && (
+      {isServer &&
+        actions.isCanManageDBs &&
+        actions.databaseType === DatabaseType.POSTGRES_LOGICAL && (
+          <RowActionButton
+            title={t('backups.logical.list.actions.verifyRestore')}
+            icon={<ShieldCheck size={18} />}
+            className="!text-accent"
+            isPending={verifyingBackupId === backup.id}
+            isDisabled={Boolean(verifyingBackupId)}
+            onClick={() => actions.onVerify(backup.id)}
+          />
+        )}
+
+      {!DOWNLOAD_ONLY_TYPES.has(actions.databaseType) && (
         <RowActionButton
-          title={t('backups.logical.list.actions.verifyRestore')}
-          icon={<ShieldCheck size={18} />}
+          title={t('backups.logical.list.actions.restore')}
+          icon={<CloudUpload size={18} />}
           className="!text-accent"
-          isPending={verifyingBackupId === backup.id}
-          isDisabled={Boolean(verifyingBackupId)}
-          onClick={() => actions.onVerify(backup.id)}
+          onClick={() => actions.onRestore(backup)}
         />
       )}
-
-      <RowActionButton
-        title={t('backups.logical.list.actions.restore')}
-        icon={<CloudUpload size={18} />}
-        className="!text-accent"
-        onClick={() => actions.onRestore(backup)}
-      />
 
       <RowActionButton
         title={t(DOWNLOAD_TOOLTIP_KEYS[actions.databaseType])}

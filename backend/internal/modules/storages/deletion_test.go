@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,6 +18,7 @@ import (
 
 	"databasus-backend/internal/app/apptest"
 	apiclient "databasus-backend/internal/lib/apiclient"
+	"databasus-backend/internal/lib/testfiles"
 	"databasus-backend/internal/lib/testwait"
 	"databasus-backend/internal/modules/storages"
 )
@@ -61,6 +63,88 @@ func TestDeleteStorage(t *testing.T) {
 		)
 		assert.Equal(t, []uuid.UUID{createdStorage.Id}, getListedStorageIDs(t, tm.owner, tm.workspace.Id))
 	})
+
+	t.Run("returns 409 in_use and keeps the storage when it is second in a config's storage list", func(t *testing.T) {
+		t.Parallel()
+
+		tm := newTeam(t)
+		primaryStorage := tm.createLocalStorage(t, "Primary")
+		secondStorage := tm.createLocalStorage(t, "Second")
+		databaseID := tm.app.InsertDatabase(t, tm.workspace.Id)
+		tm.app.InsertBackupConfigUsingStorage(
+			t,
+			apptest.StorageUse{DatabaseID: databaseID, StorageID: primaryStorage.Id},
+		)
+		tm.app.AppendStorageToBackupConfig(t, apptest.StorageUse{DatabaseID: databaseID, StorageID: secondStorage.Id})
+
+		response := deleteStorage(t, tm.owner, secondStorage.Id)
+
+		requireProblem(t, response.StatusCode(), response.Body, http.StatusConflict, apiclient.ProblemCodeInUse)
+		assert.ElementsMatch(t, []uuid.UUID{primaryStorage.Id, secondStorage.Id},
+			getListedStorageIDs(t, tm.owner, tm.workspace.Id))
+	})
+
+	for _, copyStatus := range []apiclient.LogicalBackupCopyStatus{
+		apiclient.LogicalBackupCopyStatusPENDING,
+		apiclient.LogicalBackupCopyStatusSTORED,
+		apiclient.LogicalBackupCopyStatusFAILING,
+	} {
+		t.Run(
+			"returns 409 in_use and keeps the storage and its "+string(copyStatus)+" backup copy",
+			func(t *testing.T) {
+				t.Parallel()
+
+				tm := newTeam(t)
+				listedStorage := tm.createLocalStorage(t, "Listed")
+				copyStorage := tm.createLocalStorage(t, "Copy")
+				databaseID := tm.app.InsertDatabase(t, tm.workspace.Id)
+				tm.app.InsertBackupConfigUsingStorage(
+					t,
+					apptest.StorageUse{DatabaseID: databaseID, StorageID: listedStorage.Id},
+				)
+				backupID := insertCompletedBackup(t, tm, databaseID, listedStorage.Id)
+				tm.app.InsertLogicalBackupCopy(t, apptest.LogicalBackupCopyRow{
+					BackupID:  backupID,
+					StorageID: copyStorage.Id,
+					Status:    copyStatus,
+				})
+
+				response := deleteStorage(t, tm.owner, copyStorage.Id)
+
+				requireProblem(t, response.StatusCode(), response.Body, http.StatusConflict, apiclient.ProblemCodeInUse)
+				assert.ElementsMatch(t, []uuid.UUID{listedStorage.Id, copyStorage.Id},
+					getListedStorageIDs(t, tm.owner, tm.workspace.Id))
+				assert.Equal(t, int64(1), tm.app.CountLogicalBackupCopies(t, backupID, copyStorage.Id))
+			},
+		)
+	}
+
+	t.Run(
+		"returns 409 in_use and keeps the storage and its pending copy of a physical wal segment of a database with a cleared list",
+		func(t *testing.T) {
+			t.Parallel()
+
+			tm := newTeam(t)
+			listedStorage := tm.createLocalStorage(t, "Listed")
+			copyStorage := tm.createLocalStorage(t, "Copy")
+			databaseID := tm.app.InsertPhysicalDatabase(t, tm.workspace.Id)
+			apptest.SaveBackupConfigWithStorages(t, tm.owner, databaseID, listedStorage.Id)
+			segment := insertCommittedWalSegment(t, tm, databaseID, listedStorage.Id)
+			tm.app.InsertPendingPhysicalWalSegmentCopy(t, apptest.PhysicalArtifactCopySeed{
+				ArtifactID: segment.ID, DatabaseID: databaseID, StorageID: copyStorage.Id, FileName: "",
+			})
+			clearedConfig := apptest.SaveBackupConfigWithStorages(t, tm.owner, databaseID)
+			require.Empty(t, clearedConfig.Storages)
+
+			response := deleteStorage(t, tm.owner, copyStorage.Id)
+
+			requireProblem(t, response.StatusCode(), response.Body, http.StatusConflict, apiclient.ProblemCodeInUse)
+			assert.ElementsMatch(t, []uuid.UUID{listedStorage.Id, copyStorage.Id},
+				getListedStorageIDs(t, tm.owner, tm.workspace.Id))
+			assert.Equal(t, 1, countRows(t, tm.app, `SELECT COUNT(*) FROM backups_physical_wal_segment_copies
+				WHERE wal_segment_id = ? AND storage_id = ? AND status = 'PENDING'`, segment.ID, copyStorage.Id))
+		},
+	)
 
 	t.Run("returns 409 in_use and keeps the storage when a physical backup config uses it", func(t *testing.T) {
 		t.Parallel()
@@ -190,8 +274,8 @@ func TestDeleteStorage(t *testing.T) {
 					return fmt.Errorf("no pending deletion of %s yet", runningFileName)
 				}
 
-				if !tm.app.IsLocalStorageStagingFilePresent(t, runningFileName) {
-					return fmt.Errorf("no staging file of %s yet", runningFileName)
+				if !tm.app.IsLocalStorageFilePresent(t, runningFileName) {
+					return fmt.Errorf("no destination file for %s yet", runningFileName)
 				}
 
 				return nil
@@ -212,7 +296,7 @@ func TestDeleteStorage(t *testing.T) {
 			require.Equal(t, http.StatusNoContent, response.StatusCode(), string(response.Body))
 			assert.Contains(t, listAuditMessages(t, tm, tm.workspace.Id),
 				"Storage deleted: Local; automatic cleanup abandoned for 1 outstanding file(s): "+runningFileName)
-			assert.True(t, tm.app.IsLocalStorageStagingFilePresent(t, runningFileName),
+			assert.True(t, tm.app.IsLocalStorageFilePresent(t, runningFileName),
 				"the deletion must leave the file of the running write in place")
 
 			require.NoError(t, contentWriter.Close())
@@ -295,8 +379,13 @@ func insertCompletedBackup(t *testing.T, tm team, databaseID, storageID uuid.UUI
 	t.Helper()
 
 	backupID := uuid.New()
-	tm.app.ExecuteSQL(t, `INSERT INTO backups_logical (id, database_id, storage_id, status, file_name)
-		VALUES (?, ?, ?, 'COMPLETED', ?)`, backupID, databaseID, storageID, "backup-"+backupID.String())
+	tm.app.InsertLogicalBackupRow(t, apptest.LogicalBackupRow{
+		ID:         backupID,
+		DatabaseID: databaseID,
+		StorageID:  storageID,
+		Status:     "COMPLETED",
+		FileName:   "backup-" + backupID.String(),
+	})
 
 	return backupID
 }
@@ -447,6 +536,7 @@ func TestAbandonStorageCleanup(t *testing.T) {
 
 				tm := newTeam(t)
 				namespace := apptest.CreateStorageNamespace(t, tm.owner, tm.workspace.Id)
+				deletion := namespace.HoldNextDeletion(t, tm.owner, shouldFail)
 				tm.app.WriteUnpublishedFile(t, namespace.StorageID, "late.dump")
 				tm.app.RequestStorageFileDeletions(t, storages.FileDeletionRequest{
 					References: []storages.StoredFileReference{
@@ -454,7 +544,7 @@ func TestAbandonStorageCleanup(t *testing.T) {
 					},
 					Scope: nil,
 				})
-				deletion := namespace.HoldNextDeletion(t, tm.owner, shouldFail)
+
 				completed := make(chan struct{})
 				go func() {
 					defer close(completed)
@@ -585,6 +675,47 @@ type storageDeletionOutcome struct {
 
 func TestDeleteStorageRegistrationRace(t *testing.T) {
 	t.Parallel()
+	for _, scenario := range []struct {
+		name         string
+		shouldRefuse bool
+	}{
+		{"removes the empty file when deletion wins before registration", false},
+		{"reports both errors when deletion wins and unlink fails", true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
+			tm := newTeam(t, apptest.WithStorageWriteBarriers())
+			storage := tm.createLocalStorage(t, "race")
+			barrier := tm.app.HoldLocalWrites(t, apptest.BeforeRegistration, "race")
+			payload := strings.NewReader("payload")
+			finished := make(chan apptest.StorageWriteResult, 1)
+			go func() {
+				finished <- tm.app.WriteStorageFileWithReceipt(t.Context(), storages.StoredFileReference{StorageID: storage.Id, FileName: "race"}, payload)
+			}()
+			barrier.Wait(t)
+			require.True(t, tm.app.IsLocalStorageFilePresent(t, "race"))
+			if scenario.shouldRefuse {
+				testfiles.RefuseRemoval(t, tm.app.GetLocalStorageFilePath("race"))
+			}
+			response := deleteStorage(t, tm.owner, storage.Id)
+			require.Equal(t, http.StatusNoContent, response.StatusCode())
+			barrier.Release()
+			result := <-finished
+			err := result.Err
+			require.ErrorContains(t, err, "already registered")
+			assert.Zero(t, result.Receipt)
+			assert.Equal(t, int(payload.Size()), payload.Len())
+			assert.Zero(t, countPendingDeletions(t, tm.app, storage.Id))
+			if scenario.shouldRefuse {
+				require.ErrorIs(t, err, testfiles.GetRemovalError())
+				info, statErr := os.Stat(tm.app.GetLocalStorageFilePath("race"))
+				require.NoError(t, statErr)
+				assert.Zero(t, info.Size())
+			} else {
+				assert.False(t, tm.app.IsLocalStorageFilePresent(t, "race"))
+			}
+		})
+	}
 
 	t.Run("refuses deletion when a concurrent registration takes the storage lock first", func(t *testing.T) {
 		t.Parallel()
@@ -679,5 +810,15 @@ func waitForBlockedStorageQuery(t *testing.T, tm team, queryPart string) {
 		}
 
 		return nil
+	})
+}
+
+func insertCommittedWalSegment(t *testing.T, tm team, databaseID, storageID uuid.UUID) apptest.PhysicalWalSegmentSeed {
+	t.Helper()
+
+	return tm.app.InsertPhysicalWalSegment(t, apptest.PhysicalWalSegmentSeed{
+		DatabaseID: databaseID, StorageID: storageID, TimelineID: 1,
+		FileName: new("wal-" + uuid.NewString()), WalFilename: "000000010000000000000001",
+		StartLSN: "0/1000000", EndLSN: "0/2000000",
 	})
 }

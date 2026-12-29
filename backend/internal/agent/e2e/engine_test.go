@@ -1,3 +1,5 @@
+//go:build linux
+
 package e2e_test
 
 import (
@@ -5,10 +7,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/google/uuid"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
@@ -20,6 +25,23 @@ import (
 	containers "databasus-backend/internal/lib/testcontainers"
 	"databasus-backend/internal/lib/testwait"
 )
+
+func TestDockerEngineExec(t *testing.T) {
+	if host := getEngineHost(); host != "" {
+		t.Setenv("DOCKER_HOST", host)
+	}
+
+	agentID := uuid.New()
+	id := createStrayContainer(t, newEngine(t, agentID), agentID)
+	engine, err := agent_container.NewDockerEngine(slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	cmd := []string{"sh", "-c", "echo 'No space left on device' >&2; exit 1"}
+
+	execution, err := engine.Exec(t.Context(), id, cmd, iotest.ErrReader(io.ErrClosedPipe), nil)
+
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Contains(t, execution.Stderr, "No space left on device")
+}
 
 func newEngine(t *testing.T, agentID uuid.UUID) *client.Client {
 	t.Helper()
@@ -46,18 +68,49 @@ func newEngine(t *testing.T, agentID uuid.UUID) *client.Client {
 				instance.ID,
 				client.ContainerRemoveOptions{Force: true, RemoveVolumes: true},
 			)
-			require.NoError(t, err)
+			if cerrdefs.IsConflict(err) {
+				removal := engine.ContainerWait(ctx, instance.ID, client.ContainerWaitOptions{
+					Condition: container.WaitConditionRemoved,
+				})
+				select {
+				case <-removal.Result:
+				case waitErr := <-removal.Error:
+					requireRemovedOrGone(t, waitErr)
+				}
+				_, err = engine.ContainerInspect(ctx, instance.ID, client.ContainerInspectOptions{})
+				require.True(
+					t,
+					cerrdefs.IsNotFound(err),
+					"container %s still present after removal: %v",
+					instance.ID,
+					err,
+				)
+				continue
+			}
+			requireRemovedOrGone(t, err)
 		}
 
 		networks, err := engine.NetworkList(ctx, client.NetworkListOptions{Filters: agentFilter(agentID)})
 		require.NoError(t, err)
 		for _, network := range networks.Items {
 			_, err := engine.NetworkRemove(ctx, network.ID, client.NetworkRemoveOptions{})
-			require.NoError(t, err)
+			requireRemovedOrGone(t, err)
 		}
 	})
 
 	return engine
+}
+
+// requireRemovedOrGone accepts a resource the agent removed itself between the listing and the
+// removal: an agent that is still stopping when the test ends cleans up its own job resources.
+func requireRemovedOrGone(t *testing.T, err error) {
+	t.Helper()
+
+	if cerrdefs.IsNotFound(err) {
+		return
+	}
+
+	require.NoError(t, err)
 }
 
 func agentFilter(agentID uuid.UUID) client.Filters {
@@ -68,7 +121,7 @@ func agentFilter(agentID uuid.UUID) client.Filters {
 
 func requireNoLeftovers(t *testing.T, engine *client.Client, agentID uuid.UUID) {
 	t.Helper()
-	testwait.Until(t, "the agent removes its containers and networks", func(ctx context.Context) error {
+	testwait.Until(t, "the agent removes its containers", func(ctx context.Context) error {
 		containers, err := engine.ContainerList(
 			ctx,
 			client.ContainerListOptions{All: true, Filters: agentFilter(agentID)},
@@ -76,33 +129,48 @@ func requireNoLeftovers(t *testing.T, engine *client.Client, agentID uuid.UUID) 
 		if err != nil {
 			return err
 		}
-		networks, err := engine.NetworkList(ctx, client.NetworkListOptions{Filters: agentFilter(agentID)})
-		if err != nil {
-			return err
-		}
-		if len(containers.Items)+len(networks.Items) > 0 {
-			return fmt.Errorf("%d containers and %d networks remain", len(containers.Items), len(networks.Items))
+		if len(containers.Items) > 0 {
+			return fmt.Errorf("%d containers remain", len(containers.Items))
 		}
 		return nil
 	})
 }
 
+// createNetwork leaves a network the way an earlier agent release left the network of a verification
+// attempt.
 func createNetwork(t *testing.T, engine *client.Client, agentID, verificationID uuid.UUID) string {
+	t.Helper()
+
+	return createBridgeNetwork(t, engine, "databasus-verif-"+verificationID.String(), map[string]string{
+		agent_container.LabelAgentID:        agentID.String(),
+		agent_container.LabelVerificationID: verificationID.String(),
+	})
+}
+
+func createUnlabeledNetwork(t *testing.T, engine *client.Client) string {
+	t.Helper()
+
+	networkID := createBridgeNetwork(t, engine, "databasus-unrelated-"+uuid.NewString(), nil)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+		defer cancel()
+
+		_, err := engine.NetworkRemove(ctx, networkID, client.NetworkRemoveOptions{})
+		requireRemovedOrGone(t, err)
+	})
+
+	return networkID
+}
+
+func createBridgeNetwork(t *testing.T, engine *client.Client, name string, labels map[string]string) string {
 	t.Helper()
 	var networkID string
 
-	err := containers.WithFreeSubnet(func(ipam *network.IPAM) error {
+	err := containers.WithFreeSubnet(t.Context(), func(ipam *network.IPAM) error {
 		created, err := engine.NetworkCreate(
 			t.Context(),
-			"databasus-verif-"+verificationID.String(),
-			client.NetworkCreateOptions{
-				Driver: "bridge",
-				IPAM:   ipam,
-				Labels: map[string]string{
-					agent_container.LabelAgentID:        agentID.String(),
-					agent_container.LabelVerificationID: verificationID.String(),
-				},
-			},
+			name,
+			client.NetworkCreateOptions{Driver: "bridge", IPAM: ipam, Labels: labels},
 		)
 		networkID = created.ID
 
@@ -115,10 +183,33 @@ func createNetwork(t *testing.T, engine *client.Client, agentID, verificationID 
 
 func readContainerStatus(t *testing.T, engine *client.Client, containerID string) string {
 	t.Helper()
+
+	return runInContainer(t, engine, containerID, "cat", "/proc/1/status")
+}
+
+func runInContainer(t *testing.T, engine *client.Client, containerID string, command ...string) string {
+	t.Helper()
+
+	output, exitCode := execInContainer(t, engine, containerID, command)
+	require.Zero(t, exitCode, output)
+
+	return output
+}
+
+func getContainerCommandExitCode(t *testing.T, engine *client.Client, containerID string, command ...string) int {
+	t.Helper()
+
+	_, exitCode := execInContainer(t, engine, containerID, command)
+
+	return exitCode
+}
+
+func execInContainer(t *testing.T, engine *client.Client, containerID string, command []string) (string, int) {
+	t.Helper()
 	execution, err := engine.ExecCreate(
 		t.Context(),
 		containerID,
-		client.ExecCreateOptions{Cmd: []string{"cat", "/proc/1/status"}, AttachStdout: true, AttachStderr: true},
+		client.ExecCreateOptions{Cmd: command, AttachStdout: true, AttachStderr: true},
 	)
 	require.NoError(t, err)
 
@@ -132,31 +223,43 @@ func readContainerStatus(t *testing.T, engine *client.Client, containerID string
 
 	inspection, err := engine.ExecInspect(t.Context(), execution.ID, client.ExecInspectOptions{})
 	require.NoError(t, err)
-	require.Zero(t, inspection.ExitCode)
 
-	return contents.String()
+	return contents.String(), inspection.ExitCode
 }
 
 func createStrayContainer(t *testing.T, engine *client.Client, agentID uuid.UUID) string {
 	t.Helper()
-	if _, err := engine.ImageInspect(t.Context(), getRestoreImages()[6]); err != nil {
-		download, err := engine.ImagePull(t.Context(), getRestoreImages()[6], client.ImagePullOptions{})
-		require.NoError(t, err)
-		_, err = io.Copy(io.Discard, download)
-		closeErr := download.Close()
-		require.NoError(t, err)
-		require.NoError(t, closeErr)
-	}
+
+	return startSleepingContainer(
+		t, engine, "databasus-stray-"+uuid.NewString(),
+		map[string]string{agent_container.LabelAgentID: agentID.String()},
+	)
+}
+
+// createLeftoverAttemptContainer leaves a container under the name and labels an earlier attempt of
+// the verification would have, so the next attempt cannot create its own until it removes this one.
+func createLeftoverAttemptContainer(t *testing.T, engine *client.Client, agentID, verificationID uuid.UUID) string {
+	t.Helper()
+
+	return startSleepingContainer(t, engine, "databasus-verif-"+verificationID.String(), map[string]string{
+		agent_container.LabelAgentID:        agentID.String(),
+		agent_container.LabelVerificationID: verificationID.String(),
+	})
+}
+
+func startSleepingContainer(t *testing.T, engine *client.Client, name string, labels map[string]string) string {
+	t.Helper()
+	strayImage := getLocalImageID(t, engine, getPinnedVerificationImage(t, "18"))
 
 	instance, err := engine.ContainerCreate(
 		t.Context(),
 		client.ContainerCreateOptions{
 			Config: &container.Config{
-				Image:  getRestoreImages()[6],
+				Image:  strayImage,
 				Cmd:    []string{"sleep", "600"},
-				Labels: map[string]string{agent_container.LabelAgentID: agentID.String()},
+				Labels: labels,
 			},
-			Name: "databasus-stray-" + uuid.NewString(),
+			Name: name,
 		},
 	)
 	require.NoError(t, err)

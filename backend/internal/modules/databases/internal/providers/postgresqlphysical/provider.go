@@ -20,23 +20,29 @@ const (
 )
 
 type Deps struct {
-	Repositories   Repositories
-	FieldEncryptor *crypto.FieldEncryptor
+	PrivateTempDir       string
+	EmbeddedPostgresPort int
+	Repositories         Repositories
+	FieldEncryptor       *crypto.FieldEncryptor
 	// Logger receives the records of the SSH tunnels the provider opens.
 	Logger *slog.Logger
 }
 
 type Provider struct {
-	repository     *settingsRepository
-	fieldEncryptor *crypto.FieldEncryptor
-	logger         *slog.Logger
+	privateTempDir       string
+	embeddedPostgresPort int
+	repository           *settingsRepository
+	fieldEncryptor       *crypto.FieldEncryptor
+	logger               *slog.Logger
 }
 
 func New(deps Deps) *Provider {
 	return &Provider{
-		repository:     deps.Repositories.settings,
-		fieldEncryptor: deps.FieldEncryptor,
-		logger:         deps.Logger,
+		privateTempDir:       deps.PrivateTempDir,
+		embeddedPostgresPort: deps.EmbeddedPostgresPort,
+		repository:           deps.Repositories.settings,
+		fieldEncryptor:       deps.FieldEncryptor,
+		logger:               deps.Logger,
 	}
 }
 
@@ -58,6 +64,27 @@ func (p *Provider) GetBackupTypes(
 	}
 
 	return p.repository.listBackupTypes(ctx, databaseIDs)
+}
+
+// GetVerificationSettings leaves out the IDs that match no physical PostgreSQL database.
+func (p *Provider) GetVerificationSettings(
+	ctx context.Context,
+	databaseIDs []uuid.UUID,
+) (map[uuid.UUID]providers.PostgresqlPhysicalVerificationSettings, error) {
+	if len(databaseIDs) == 0 {
+		return map[uuid.UUID]providers.PostgresqlPhysicalVerificationSettings{}, nil
+	}
+
+	return p.repository.listVerificationSettings(ctx, databaseIDs)
+}
+
+// AdoptClusterIdentity saves the identity of a new cluster only while the database still holds the
+// expected identifier, and reports whether it saved.
+func (p *Provider) AdoptClusterIdentity(
+	ctx context.Context,
+	change providers.PhysicalClusterIdentityChange,
+) (bool, error) {
+	return p.repository.updateClusterIdentity(ctx, change)
 }
 
 func (p *Provider) Validate(settings providers.Settings) error {
@@ -92,12 +119,13 @@ func (p *Provider) Validate(settings providers.Settings) error {
 	}
 
 	err = pgshared.ValidateNotEmbeddedTarget(pgshared.EmbeddedTargetSpec{
-		Host:               physicalSettings.Host,
-		Port:               physicalSettings.Port,
-		DatabaseName:       "",
-		IsPhysical:         true,
-		IsSSHTunnelEnabled: physicalSettings.SSHTunnel.IsEnabled,
-		SSHBastionHost:     physicalSettings.SSHTunnel.Host,
+		EmbeddedPostgresPort: p.embeddedPostgresPort,
+		Host:                 physicalSettings.Host,
+		Port:                 physicalSettings.Port,
+		DatabaseName:         "",
+		IsPhysical:           true,
+		IsSSHTunnelEnabled:   physicalSettings.SSHTunnel.IsEnabled,
+		SSHBastionHost:       physicalSettings.SSHTunnel.Host,
 	})
 	if err != nil {
 		return providers.NewInvalidSettingError("host", err.Error())
@@ -152,17 +180,7 @@ func (p *Provider) CopyForNewDatabase(settings providers.Settings) providers.Set
 }
 
 func (p *Provider) Connect(ctx context.Context, settings providers.Settings) (providers.ConnectedDatabase, error) {
-	physicalSettings, err := providers.CastSettings[Settings](settings)
-	if err != nil {
-		return nil, err
-	}
-
-	engineSettings, err := p.decryptEngineSettings(physicalSettings)
-	if err != nil {
-		return nil, err
-	}
-
-	return openConnectedDatabase(ctx, p.logger, connection{settings: physicalSettings, engineSettings: engineSettings})
+	return p.openConnectedDatabase(ctx, settings)
 }
 
 func (p *Provider) GetTelemetryFacts(settings providers.Settings) (providers.TelemetryFacts, error) {
@@ -176,6 +194,15 @@ func (p *Provider) GetTelemetryFacts(settings providers.Settings) (providers.Tel
 		PhysicalBackupType: physicalSettings.BackupType,
 		IsSSHTunnelEnabled: physicalSettings.SSHTunnel.IsEnabled,
 	}, nil
+}
+
+func (p *Provider) IsNeonHost(settings providers.Settings) (bool, error) {
+	physicalSettings, err := providers.CastSettings[Settings](settings)
+	if err != nil {
+		return false, err
+	}
+
+	return pgshared.IsNeonHost(physicalSettings.Host), nil
 }
 
 func (p *Provider) GetConnectionSettings(
@@ -221,13 +248,15 @@ func (p *Provider) decryptEngineSettings(settings Settings) (pgphysical.Settings
 	}
 
 	return pgphysical.Settings{
-		Host:      settings.Host,
-		HostAddr:  "",
-		Port:      settings.Port,
-		Username:  settings.Username,
-		Password:  password,
-		TLS:       tls,
-		SSHTunnel: tunnelSettings,
+		PrivateTempDir:       p.privateTempDir,
+		EmbeddedPostgresPort: p.embeddedPostgresPort,
+		Host:                 settings.Host,
+		HostAddr:             "",
+		Port:                 settings.Port,
+		Username:             settings.Username,
+		Password:             password,
+		TLS:                  tls,
+		SSHTunnel:            tunnelSettings,
 	}, nil
 }
 

@@ -10,10 +10,6 @@ import (
 )
 
 const (
-	// Sidecar suffix mirrors the executor's metadata convention; every FULL /
-	// INCR / WAL / history artifact has a sibling "<name>.metadata".
-	metadataSuffix = ".metadata"
-
 	// One DELETE transaction never removes more than this many WAL rows per
 	// batch, so the anchor-FULL lock is not held across an unbounded delete.
 	maxWalDeleteBatchRows = 50
@@ -24,56 +20,16 @@ const (
 	unboundedWalBudgetMB = 1e18
 )
 
-// Service owns the transactional, multi-table operations over the
-// physical catalog that the cleaner needs: chain-cascade deletion (file before
-// row, leaves before parents), usage accounting, and orphan-WAL deletion. It is
-// the single seam through which the cleaner mutates catalog rows — the cleaner
-// never issues raw DELETEs.
-// DeleteFull cascades one chain's deletion bounded by walByteBudgetMB. The
-// order is WAL (oldest LSN first) → INCRs (leaves first) → orphaned history →
-// the FULL itself, each object deleted from storage before its row. Idempotent:
-// a missing FULL is a no-op (a peer already deleted it); a budget-capped call
-// returns ChainFullyDeleted=false and the caller resumes next tick.
 func (s *Service) DeleteFull(
 	ctx context.Context,
 	rootFullBackupID uuid.UUID,
 	walByteBudgetMB float64,
 ) (DeletedSummary, error) {
-	return s.cascadeDelete(ctx, rootFullBackupID, walByteBudgetMB, false)
+	return s.applyRetention(ctx, rootFullBackupID, walByteBudgetMB, false)
 }
 
-// DeleteFullCompletely removes a whole chain in one user-initiated call, looping
-// DeleteFull with an unbounded budget until the FULL row is gone. The cleaner
-// uses the budgeted DeleteFull to spread work across ticks; the API delete path
-// uses this so the user sees the chain fully removed rather than partially.
-func (s *Service) DeleteFullCompletely(
-	ctx context.Context,
-	rootFullBackupID uuid.UUID,
-) (DeletedSummary, error) {
-	total := DeletedSummary{RootFullBackupID: rootFullBackupID}
-
-	for {
-		summary, err := s.DeleteFull(ctx, rootFullBackupID, unboundedWalBudgetMB)
-		if err != nil {
-			return total, err
-		}
-
-		total.WalSegments += summary.WalSegments
-		total.Incrementals += summary.Incrementals
-		total.HistoryFiles += summary.HistoryFiles
-		total.BytesDeletedMB += summary.BytesDeletedMB
-		total.ChainFullyDeleted = summary.ChainFullyDeleted
-
-		if summary.ChainFullyDeleted {
-			return total, nil
-		}
-
-		// Nothing left to delete and the FULL is still not gone means a peer
-		// already removed it (idempotent no-op) — stop rather than spin.
-		if summary.WalSegments == 0 && summary.Incrementals == 0 {
-			return total, nil
-		}
-	}
+func (s *Service) DeleteFullCompletely(ctx context.Context, full *catalog.Backup) (DeletedSummary, error) {
+	return s.cascadeDelete(ctx, full, unboundedWalBudgetMB, false)
 }
 
 // DeleteChainDependentsKeepFull strips a chain's INCRs and WAL but leaves the
@@ -84,17 +40,47 @@ func (s *Service) DeleteChainDependentsKeepFull(
 	rootFullBackupID uuid.UUID,
 	walByteBudgetMB float64,
 ) (DeletedSummary, error) {
-	return s.cascadeDelete(ctx, rootFullBackupID, walByteBudgetMB, true)
+	return s.applyRetention(ctx, rootFullBackupID, walByteBudgetMB, true)
+}
+
+func (s *Service) applyRetention(
+	ctx context.Context,
+	id uuid.UUID,
+	budget float64,
+	keepFull bool,
+) (DeletedSummary, error) {
+	full, found, err := s.backupRepository.FindByID(ctx, id)
+	if err != nil || !found {
+		return DeletedSummary{}, err
+	}
+	checked, err := s.CheckBackupDeletion(ctx, full, keepFull)
+	if err != nil {
+		return DeletedSummary{}, err
+	}
+	return s.cascadeDelete(checked.WithContext(ctx), full, budget, keepFull)
 }
 
 func (s *Service) DeleteOrphanWalSegmentsInSpan(
 	ctx context.Context,
 	spec DeleteOrphanWalSegmentsSpec,
 ) (int, float64, error) {
+	files, err := s.copies.WalSegments.FindStoredFilesInSpan(
+		ctx,
+		spec.SourceClusterID,
+		catalog.TimelineSpan{TimelineID: spec.TimelineID, Span: spec.Span},
+	)
+	if err != nil {
+		return 0, 0, err
+	}
+	checked, err := s.storages.CheckFileDeletions(ctx, files)
+	if err != nil {
+		return 0, 0, err
+	}
+
 	var deletedRows int
 	var deletedMB float64
 
-	txErr := s.transactor.Transaction(ctx, func(ctx context.Context) error {
+	txErr := s.transactor.Transaction(checked.WithContext(ctx), func(ctx context.Context) error {
 		if err := s.backupRepository.AcquireBackupAndOrphanCleanupLock(ctx, spec.DatabaseID); err != nil {
 			return err
 		}
@@ -107,23 +93,18 @@ func (s *Service) DeleteOrphanWalSegmentsInSpan(
 			return nil
 		}
 
-		hasAnchoringFull, err := s.backupRepository.HasCompletedFullBackupCoveringWal(ctx,
-			spec.DatabaseID,
-			spec.TimelineID,
-			spec.Span.End,
-		)
+		chainCatalog, err := s.loadChainCatalog(ctx, spec.SourceClusterID)
 		if err != nil {
 			return err
 		}
-		if hasAnchoringFull {
+		if !newWalOwnership(chainCatalog, uuid.Nil).isUnreferenced(spec.TimelineID, spec.Span) {
 			return nil
 		}
 
-		rows, mb, _, err := s.deleteWalInSpanBudgeted(
+		rows, mb, _, err := s.deleteWalInSpansBudgeted(
 			ctx,
-			spec.DatabaseID,
-			spec.TimelineID,
-			spec.Span,
+			spec.SourceClusterID,
+			[]catalog.TimelineSpan{{TimelineID: spec.TimelineID, Span: spec.Span}},
 			spec.WalByteBudgetMB,
 			true,
 		)
@@ -190,25 +171,25 @@ func (s *Service) ListBackups(ctx context.Context, query catalog.BackupListQuery
 
 func (s *Service) cascadeDelete(
 	ctx context.Context,
-	rootFullBackupID uuid.UUID,
+	targetFull *catalog.Backup,
 	walByteBudgetMB float64,
 	keepFull bool,
 ) (DeletedSummary, error) {
+	rootFullBackupID := targetFull.ID
 	summary := DeletedSummary{RootFullBackupID: rootFullBackupID}
-
-	targetFull, _, err := s.backupRepository.FindByID(ctx, rootFullBackupID)
-	if err != nil {
-		return DeletedSummary{}, err
-	}
-	if targetFull == nil {
-		return summary, nil
-	}
 
 	txErr := s.transactor.Transaction(ctx, func(ctx context.Context) error {
 		if err := s.backupRepository.AcquireBackupAndOrphanCleanupLock(ctx,
 			targetFull.DatabaseID,
 		); err != nil {
 			return err
+		}
+
+		isBudgeted := walByteBudgetMB != unboundedWalBudgetMB
+		if isBudgeted {
+			if err := s.configs.LockBackupConfigForPublication(ctx, targetFull.DatabaseID); err != nil {
+				return err
+			}
 		}
 
 		lockedFull, isFound, err := s.backupRepository.FindByIDForUpdate(ctx, rootFullBackupID)
@@ -219,38 +200,28 @@ func (s *Service) cascadeDelete(
 			return nil
 		}
 
-		var span catalog.LSNRange
-		var hasDeletableWal bool
-
-		var hasRunningFull bool
-		if keepFull {
-			hasRunningFull, err = s.backupRepository.HasRunningFullBackup(ctx, lockedFull.DatabaseID)
+		var walPlan walRemovalPlan
+		if isBudgeted {
+			plan, err := s.getDeletionPlan(ctx, lockedFull, keepFull)
 			if err != nil {
 				return err
 			}
-			if !hasRunningFull {
-				span, err = s.backupRepository.GetOwnershipSpan(ctx, lockedFull)
-				hasDeletableWal = true
+			if err := storages.RequireCheckedDeletions(ctx, plan.files); err != nil {
+				return err
 			}
+			walPlan = plan.wal
 		} else {
-			walPlan, planErr := s.getFullRemovalWalPlan(ctx, lockedFull)
-			if planErr != nil {
-				return planErr
+			walPlan, err = s.getWalRemovalPlan(ctx, lockedFull, keepFull)
+			if err != nil {
+				return err
 			}
-			span = walPlan.span
-			hasDeletableWal = walPlan.hasDeletableWal
-			hasRunningFull = walPlan.hasRunningFull
-		}
-		if err != nil {
-			return err
 		}
 
-		if hasDeletableWal {
-			walRows, walBytes, budgetHit, err := s.deleteWalInSpanBudgeted(
+		if len(walPlan.spans) > 0 {
+			walRows, walBytes, budgetHit, err := s.deleteWalInSpansBudgeted(
 				ctx,
-				lockedFull.DatabaseID,
-				lockedFull.TimelineID,
-				span,
+				lockedFull.SourceClusterID,
+				walPlan.spans,
 				walByteBudgetMB,
 				false,
 			)
@@ -277,7 +248,7 @@ func (s *Service) cascadeDelete(
 			return nil
 		}
 
-		if !hasRunningFull {
+		if !walPlan.hasRunningFull {
 			historyCount, err := s.deleteOrphanedHistoryFiles(ctx, lockedFull)
 			summary.HistoryFiles = historyCount
 			if err != nil {
@@ -285,7 +256,7 @@ func (s *Service) cascadeDelete(
 			}
 		}
 
-		if err := s.deleteFullArtifactAndRow(ctx, lockedFull); err != nil {
+		if err := s.deleteBackupArtifactAndRow(ctx, lockedFull); err != nil {
 			return err
 		}
 
@@ -300,59 +271,77 @@ func (s *Service) cascadeDelete(
 	return summary, nil
 }
 
-type fullRemovalWalPlan struct {
-	span            catalog.LSNRange
-	hasDeletableWal bool
-	hasRunningFull  bool
+type walRemovalPlan struct {
+	spans          []catalog.TimelineSpan
+	hasRunningFull bool
 }
 
-func (s *Service) getFullRemovalWalPlan(
-	ctx context.Context,
-	full *catalog.Backup,
-) (fullRemovalWalPlan, error) {
+// getWalRemovalPlan returns the WAL a chain's removal may delete: the chain's ownership span along
+// its line. A running FULL may anchor any archived WAL, so nothing is deleted while one runs.
+// Removing the FULL itself keeps its WAL when an older completed FULL's line still replays it; a
+// FULL_BACKUPS cleanup that keeps the FULL sheds the owned WAL regardless.
+func (s *Service) getWalRemovalPlan(ctx context.Context, full *catalog.Backup, keepFull bool) (walRemovalPlan, error) {
 	hasRunningFull, err := s.backupRepository.HasRunningFullBackup(ctx, full.DatabaseID)
 	if err != nil {
-		return fullRemovalWalPlan{}, err
+		return walRemovalPlan{}, err
 	}
 	if hasRunningFull {
-		return fullRemovalWalPlan{hasRunningFull: true}, nil
+		return walRemovalPlan{hasRunningFull: true}, nil
 	}
 
 	if full.StartLSN == nil {
-		return fullRemovalWalPlan{}, nil
+		return walRemovalPlan{}, nil
 	}
 
-	hasPredecessor, err := s.backupRepository.HasCompletedFullBefore(ctx, full)
+	chainCatalog, err := s.loadChainCatalog(ctx, full.SourceClusterID)
 	if err != nil {
-		return fullRemovalWalPlan{}, err
-	}
-	if hasPredecessor {
-		return fullRemovalWalPlan{}, nil
+		return walRemovalPlan{}, err
 	}
 
-	span, err := s.backupRepository.GetOwnershipSpan(ctx, full)
+	if !keepFull && hasPredecessorOnLine(chainCatalog, full) {
+		return walRemovalPlan{}, nil
+	}
+
+	spans, err := getOwnedWalSpans(chainCatalog, full)
 	if err != nil {
-		return fullRemovalWalPlan{}, err
+		return walRemovalPlan{}, err
 	}
 
-	return fullRemovalWalPlan{span: span, hasDeletableWal: true}, nil
+	return walRemovalPlan{spans: spans}, nil
 }
 
-// deleteWalInSpanBudgeted removes only WAL rows lying fully inside the span. The
-// upper bound is the segment's end_lsn, not its start_lsn: a span ends at the
-// next chain's start_lsn, which sits inside a segment, and that straddling
-// segment carries the bytes the next chain replays from. Bounding on start_lsn
-// would delete it along with the chain being pruned. Storage
-// deletes are fail-closed: a transient DeleteFile error aborts the batch (the
-// rows survive and retry) rather than orphaning an object. lockRows takes a
-// row-level FOR UPDATE on each batch (orphan path, no anchor FULL to serialize
-// on); when false the caller already holds the anchor FULL lock. Returns rows
-// deleted, MB deleted, and whether the budget capped the run (more rows remain).
+// deleteWalInSpansBudgeted deletes the WAL fully inside each span in turn, sharing one budget.
+func (s *Service) deleteWalInSpansBudgeted(
+	ctx context.Context,
+	sourceClusterID uuid.UUID,
+	spans []catalog.TimelineSpan,
+	walByteBudgetMB float64,
+	lockRows bool,
+) (deletedRows int, deletedMB float64, budgetHit bool, err error) {
+	for _, span := range spans {
+		spanRows, spanMB, isBudgetHit, spanErr := s.deleteWalInSpanBudgeted(
+			ctx,
+			sourceClusterID,
+			span,
+			walByteBudgetMB-deletedMB,
+			lockRows,
+		)
+		deletedRows += spanRows
+		deletedMB += spanMB
+		if spanErr != nil || isBudgetHit {
+			return deletedRows, deletedMB, isBudgetHit, spanErr
+		}
+	}
+
+	return deletedRows, deletedMB, false, nil
+}
+
+// A segment straddling the next chain's start still carries bytes it needs.
+// Orphan cleanup locks the rows because it has no full backup to lock.
 func (s *Service) deleteWalInSpanBudgeted(
 	ctx context.Context,
-	databaseID uuid.UUID,
-	timelineID int,
-	span catalog.LSNRange,
+	sourceClusterID uuid.UUID,
+	span catalog.TimelineSpan,
 	walByteBudgetMB float64,
 	lockRows bool,
 ) (deletedRows int, deletedMB float64, budgetHit bool, err error) {
@@ -360,11 +349,11 @@ func (s *Service) deleteWalInSpanBudgeted(
 		segments, findErr := s.walSegmentRepository.FindContained(
 			ctx,
 			catalog.ContainedWalQuery{
-				DatabaseID: databaseID,
-				TimelineID: timelineID,
-				Span:       span,
-				Limit:      maxWalDeleteBatchRows,
-				ShouldLock: lockRows,
+				SourceClusterID: sourceClusterID,
+				TimelineID:      span.TimelineID,
+				Span:            span.Span,
+				Limit:           maxWalDeleteBatchRows,
+				ShouldLock:      lockRows,
 			},
 		)
 		if findErr != nil {
@@ -376,15 +365,7 @@ func (s *Service) deleteWalInSpanBudgeted(
 		}
 
 		for _, segment := range segments {
-			if segment.FileName != nil {
-				if delErr := s.requestFileDeletions(ctx, segment.StorageID,
-					*segment.FileName, *segment.FileName+metadataSuffix,
-				); delErr != nil {
-					return deletedRows, deletedMB, false, delErr
-				}
-			}
-
-			if err = s.walSegmentRepository.DeleteByID(ctx, segment.ID); err != nil {
+			if err = s.deleteWalSegment(ctx, segment); err != nil {
 				return deletedRows, deletedMB, false, err
 			}
 
@@ -430,17 +411,7 @@ func (s *Service) deleteIncrementalSet(
 	var deletedMB float64
 
 	for _, incremental := range ordered {
-		if incremental.FileName != nil {
-			if err := s.requestFileDeletions(ctx, incremental.StorageID,
-				*incremental.FileName,
-				*incremental.FileName+metadataSuffix,
-				incremental.GetManifestFileName(),
-			); err != nil {
-				return deleted, deletedMB, err
-			}
-		}
-
-		if err := s.backupRepository.DeleteByID(ctx, incremental.ID); err != nil {
+		if err := s.deleteBackupArtifactAndRow(ctx, incremental); err != nil {
 			return deleted, deletedMB, err
 		}
 
@@ -495,37 +466,29 @@ func collectIncrementalSubtree(
 	return subtree
 }
 
-// deleteOrphanedHistoryFiles drops the history files of the FULL's timeline only
-// when no other COMPLETED FULL survives on that timeline — otherwise the history
-// still anchors a living chain.
+// deleteOrphanedHistoryFiles drops the history of the FULL's timeline once no other completed FULL
+// has that timeline on its line. WAL of the timeline that no remaining line holds goes with it:
+// without its history such WAL would look like a promoted timeline whose history is still pending,
+// which the orphan sweep never removes.
 func (s *Service) deleteOrphanedHistoryFiles(
 	ctx context.Context,
 	full *catalog.Backup,
 ) (int, error) {
-	hasSurvivingFull, err := s.backupRepository.HasSurvivingCompletedFullOnTimeline(ctx, full)
+	historyFiles, err := s.getOrphanedHistory(ctx, full)
 	if err != nil {
 		return 0, err
 	}
 
-	if hasSurvivingFull {
-		return 0, nil
-	}
-
-	historyFiles, err := s.walHistoryRepository.FindAllByDatabaseTimeline(ctx, full.DatabaseID, full.TimelineID)
-	if err != nil {
-		return 0, err
+	if len(historyFiles) > 0 {
+		if err := s.deleteUnreferencedTimelineWal(ctx, full); err != nil {
+			return 0, err
+		}
 	}
 
 	deleted := 0
 
 	for _, historyFile := range historyFiles {
-		if err := s.requestFileDeletions(ctx, historyFile.StorageID,
-			historyFile.FileName, historyFile.FileName+metadataSuffix,
-		); err != nil {
-			return deleted, err
-		}
-
-		if err := s.walHistoryRepository.DeleteByID(ctx, historyFile.ID); err != nil {
+		if err := s.deleteHistoryFile(ctx, historyFile); err != nil {
 			return deleted, err
 		}
 
@@ -535,40 +498,88 @@ func (s *Service) deleteOrphanedHistoryFiles(
 	return deleted, nil
 }
 
-func (s *Service) deleteFullArtifactAndRow(
-	ctx context.Context,
-	full *catalog.Backup,
-) error {
-	if full.FileName != nil {
-		if err := s.requestFileDeletions(ctx, full.StorageID,
-			*full.FileName,
-			*full.FileName+metadataSuffix,
-			full.GetManifestFileName(),
-		); err != nil {
-			return err
-		}
+func (s *Service) getOrphanedHistory(ctx context.Context, full *catalog.Backup) ([]*catalog.WalHistoryFile, error) {
+	chainCatalog, err := s.loadChainCatalog(ctx, full.SourceClusterID)
+	if err != nil {
+		return nil, err
 	}
 
-	return s.backupRepository.DeleteByID(ctx, full.ID)
+	ownership := newWalOwnership(chainCatalog, full.ID)
+	if ownership.hasTimelineOnAnyLine(full.TimelineID) {
+		return nil, nil
+	}
+
+	return s.walHistoryRepository.FindAllBySourceClusterTimeline(ctx, full.SourceClusterID, full.TimelineID)
 }
 
-// requestFileDeletions records the obligation to remove these files in the transaction
-// the context carries, the one that removes the rows naming them. Nothing reaches the provider
-// here, so a rolled back cascade leaves every object intact and a storage outage
-// does not decide whether a catalog row may go.
-func (s *Service) requestFileDeletions(
-	ctx context.Context,
-	storageID uuid.UUID,
-	fileNames ...string,
-) error {
-	references := make([]storages.StoredFileReference, 0, len(fileNames))
+func (s *Service) deleteUnreferencedTimelineWal(ctx context.Context, full *catalog.Backup) error {
+	span := catalog.TimelineSpan{TimelineID: full.TimelineID, Span: catalog.LSNRange{End: catalog.LSNMax}}
+	_, _, _, err := s.deleteWalInSpanBudgeted(ctx, full.SourceClusterID, span, unboundedWalBudgetMB, false)
+	return err
+}
 
-	for _, fileName := range fileNames {
-		references = append(references,
-			storages.StoredFileReference{StorageID: storageID, FileName: fileName})
+func (s *Service) deleteWalSegment(ctx context.Context, segment *catalog.WalSegment) error {
+	deletedCopies, err := s.copies.WalSegments.DeleteBySegmentID(ctx, segment.ID)
+	if err != nil {
+		return err
 	}
 
-	if captured, isCapturing := ctx.Value(storageSwitchFilesKey{}).(*storageSwitchFiles); isCapturing {
+	err = s.forgetDeletedCopies(
+		ctx,
+		catalog.GetStoredFilesOfCopies(deletedCopies),
+		catalog.GetCopyingIDs(deletedCopies),
+	)
+	if err != nil {
+		return err
+	}
+
+	return s.walSegmentRepository.DeleteByID(ctx, segment.ID)
+}
+
+func (s *Service) deleteHistoryFile(ctx context.Context, historyFile *catalog.WalHistoryFile) error {
+	deletedCopies, err := s.copies.WalHistoryFiles.DeleteByHistoryFileID(ctx, historyFile.ID)
+	if err != nil {
+		return err
+	}
+
+	err = s.forgetDeletedCopies(
+		ctx,
+		catalog.GetStoredFilesOfCopies(deletedCopies),
+		catalog.GetCopyingIDs(deletedCopies),
+	)
+	if err != nil {
+		return err
+	}
+
+	return s.walHistoryRepository.DeleteByID(ctx, historyFile.ID)
+}
+
+func (s *Service) deleteBackupArtifactAndRow(ctx context.Context, backup *catalog.Backup) error {
+	deletedCopies, err := s.copies.Backups.DeleteByBackupID(ctx, backup.ID)
+	if err != nil {
+		return err
+	}
+
+	err = s.forgetDeletedCopies(
+		ctx,
+		catalog.GetStoredFilesOfCopies(deletedCopies),
+		catalog.GetCopyingIDs(deletedCopies),
+	)
+	if err != nil {
+		return err
+	}
+
+	return s.backupRepository.DeleteByID(ctx, backup.ID)
+}
+
+// An outage during inspection preserves the catalog. An outage after inspection
+// leaves these requests pending until the worker can reach storage again.
+func (s *Service) requestFileDeletions(ctx context.Context, references []storages.StoredFileReference) error {
+	if len(references) == 0 {
+		return nil
+	}
+
+	if captured, isCapturing := ctx.Value(removedFilesKey{}).(*removedFiles); isCapturing {
 		captured.references = append(captured.references, references...)
 		return nil
 	}

@@ -91,7 +91,15 @@ func (m *Module) GetStorageBlockingTransfer(ctx context.Context, storageID uuid.
 	return m.storages.GetStorageBlockingTransfer(ctx, storageID)
 }
 
-func (m *Module) GetStorageTypes(ctx context.Context) ([]storage.Type, error) {
+func (m *Module) GetStoragesBlockingChanges(ctx context.Context, storageIDs []uuid.UUID) ([]storage.Storage, error) {
+	return m.storages.GetStoragesBlockingChanges(ctx, storageIDs)
+}
+
+func (m *Module) GetAllStorages(ctx context.Context) ([]storage.Storage, error) {
+	return m.storages.GetAllStorages(ctx)
+}
+
+func (m *Module) GetStorageTypes(ctx context.Context) (map[uuid.UUID]storage.Type, error) {
 	return m.storages.GetStorageTypes(ctx)
 }
 
@@ -105,6 +113,10 @@ func (m *Module) OnWorkspaceDeleting(ctx context.Context, event workspaces.Works
 
 func (m *Module) SubscribeToStorageTransferring(handler storage.TransferringHandler) {
 	m.transfers.SubscribeToTransferring(handler)
+}
+
+func (m *Module) SubscribeToStorageDeleting(handler storage.DeletingHandler) {
+	m.storages.SubscribeToDeleting(handler)
 }
 
 func (m *Module) GetJobs() []background.Job {
@@ -128,4 +140,30 @@ func (m *Module) GetPendingFileReferences(ctx context.Context, prefix string) ([
 
 func (m *Module) RequestDiscardedFileDeletions(ctx context.Context, request files.DiscardedFiles) error {
 	return m.files.RequestDiscardedFileDeletions(ctx, request)
+}
+
+func (m *Module) SubscribeToLocalFileRegistering(handler files.RegistrationHandler) {
+	m.files.SubscribeToLocalFileRegistering(handler)
+}
+
+func (m *Module) WriteSelectedFile(
+	ctx context.Context,
+	target files.SelectedFile,
+	file io.Reader,
+) (files.WriteReceipt, error) {
+	return m.files.WriteSelectedFile(ctx, target, file)
+}
+
+func (m *Module) CheckFileDeletions(
+	ctx context.Context,
+	references []files.StoredFileReference,
+) (files.CheckedDeletions, error) {
+	return m.files.CheckFileDeletions(ctx, references)
+}
+
+func (m *Module) GetDeletableFiles(
+	ctx context.Context,
+	references []files.StoredFileReference,
+) map[files.StoredFileReference]bool {
+	return m.files.GetDeletableFiles(ctx, references)
 }

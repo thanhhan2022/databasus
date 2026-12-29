@@ -12,6 +12,7 @@ import {
   PhysicalDatabaseBackupType,
   createDefaultDatabaseSettings,
 } from '@/entities/databases';
+import { DesktopContext } from '@/entities/users';
 // @vitest-environment happy-dom
 import { DatabaseTestScreen as DatabaseComponent } from '@/pages/databases/ui/test/DatabaseTestScreen';
 import { verificationRunsApi } from '@/pages/databases/verification/api/verificationRunsApi';
@@ -370,6 +371,7 @@ describe('DatabaseComponent', () => {
       isAutomaticVerificationEnabled: false,
       scheduleType: 'AFTER_BACKUP' as const,
       schedule: { type: 'DAILY' as const, timeOfDay: '00:00' },
+      afterBackupKinds: [],
       notificationTriggers: [],
     };
     let storedVerificationConfig = verificationConfig;
@@ -405,6 +407,7 @@ describe('DatabaseComponent', () => {
       isAutomaticVerificationEnabled: false,
       scheduleType: 'AFTER_BACKUP' as const,
       schedule: { type: 'DAILY' as const, timeOfDay: '00:00' },
+      afterBackupKinds: [],
       notificationTriggers: [],
     };
     let verificationConfigRequests = 0;
@@ -535,7 +538,8 @@ describe('DatabaseComponent backup configuration answers', () => {
         HttpResponse.json({
           cleanup: { pendingFileCount: 0, failedFileCount: 0 },
           databaseId: params.databaseId,
-          storageId: null,
+          storages: [],
+          completedBackupCount: 0,
           isBackupsEnabled: true,
           encryption: 'NONE',
           settings,
@@ -557,7 +561,6 @@ describe('DatabaseComponent backup configuration answers', () => {
     answer: { status: 200 | 403 },
   ) => {
     const saveCall = vi.spyOn(backupConfigApi, 'updateBackupConfig');
-    const historyCall = vi.spyOn(backupConfigApi, 'hasBackupHistory');
     const save = createPendingApiResponse();
     const showAlert = vi.fn();
     const onDatabaseChanged = vi.fn();
@@ -589,7 +592,8 @@ describe('DatabaseComponent backup configuration answers', () => {
             ? HttpResponse.json({
                 cleanup: { pendingFileCount: 0, failedFileCount: 0 },
                 databaseId: databases[0].id,
-                storageId: null,
+                storages: [],
+                completedBackupCount: 0,
                 isBackupsEnabled: true,
                 encryption: 'NONE',
                 settings,
@@ -597,7 +601,6 @@ describe('DatabaseComponent backup configuration answers', () => {
             : HttpResponse.json(buildProblem('permission_denied', 403), { status: 403 }),
         );
         await Promise.allSettled([saveCall.mock.results[0].value]);
-        await Promise.allSettled(historyCall.mock.results.map((call) => call.value));
       });
     };
 
@@ -653,7 +656,7 @@ describe('DatabaseComponent backup configuration answers', () => {
       { outcome: 'successful', status: 200 as const },
       { outcome: 'refused', status: 403 as const },
     ])('shows no feedback for a $outcome answer after a session change', async ({ status }) => {
-      activateSession({ token: 'first-token', userId: 'first-user' });
+      activateSession({ userId: 'first-user' });
       const database = buildScreenDatabase('first-database', type);
       const { settleAnswer, showAlert, onDatabaseChanged } = await startHeldSave(
         [database],
@@ -678,7 +681,8 @@ describe('DatabaseComponent backup configuration answers', () => {
   const buildCompletedBackup = (databaseId: string) => ({
     id: 'completed-backup',
     databaseId,
-    storageId: 'storage-id',
+    method: 'LOGICAL' as const,
+    copies: [{ storageId: 'storage-id', status: 'STORED' as const }],
     status: 'COMPLETED' as const,
     sizeMb: 12,
     rawDatabaseSizeMb: 40,
@@ -691,11 +695,43 @@ describe('DatabaseComponent backup configuration answers', () => {
   const buildStartedVerification = (databaseId: string) => ({
     id: 'verification-id',
     databaseId,
+    method: 'LOGICAL' as const,
     backupId: 'completed-backup',
     trigger: 'MANUAL' as const,
     status: 'COMPLETED' as const,
     attemptCount: 1,
     createdAt: '2026-10-27T10:00:00Z',
+  });
+
+  it('keeps logical backups and restores without verification controls on Desktop', async () => {
+    const database = buildScreenDatabase('orders', DatabaseType.POSTGRES_LOGICAL);
+    declareSavedScreen([database], logicalSettings);
+    server.use(
+      mockApi.get('/logical-backups', 200, {
+        totalUsageMb: 12,
+        items: [
+          { ...buildCompletedBackup(database.id), verificationStatus: 'VERIFIED_SUCCESSFUL' },
+        ],
+      }),
+    );
+
+    const { user } = renderScreen(
+      <DesktopContext value>
+        <DatabaseComponent {...databaseScreenProps} databaseId={database.id} />
+      </DesktopContext>,
+    );
+    await screen.findAllByText('Successful');
+
+    expect(screen.queryByRole('tab', { name: 'Verifications' })).toBeNull();
+    expect(screen.queryAllByText('Verified')).toHaveLength(0);
+    expect(screen.queryAllByRole('button', { name: /^Verify restore/ })).toHaveLength(0);
+    expect(screen.getAllByRole('button', { name: 'Restore from backup' })).toHaveLength(2);
+    expect(screen.getAllByRole('button', { name: /^Download backup file/ })).toHaveLength(2);
+
+    await user.click(screen.getByRole('tab', { name: 'Config' }));
+
+    expect(screen.getByText('Healthcheck settings')).toBeTruthy();
+    expect(screen.queryByText('Restore verification')).toBeNull();
   });
 
   it('starts the check of the chosen backup, reports it and opens the Verifications tab after Queue check is accepted', async () => {
@@ -810,6 +846,23 @@ describe('DatabaseComponent backup configuration answers', () => {
       view.rerender(renderSelectedDatabase(mysqlDatabase.id));
 
       await expectBackupsTabShown();
+    });
+
+    it('keeps the verifications tab when a physical database is selected on it', async () => {
+      const logicalDatabase = buildScreenDatabase('logical', DatabaseType.POSTGRES_LOGICAL);
+      const physicalDatabase = buildScreenDatabase('physical', DatabaseType.POSTGRES_PHYSICAL);
+      declareTabRequests([logicalDatabase, physicalDatabase]);
+      const view = renderScreen(renderSelectedDatabase(logicalDatabase.id));
+      await view.user.click(await screen.findByText('Verifications'));
+
+      view.rerender(renderSelectedDatabase(physicalDatabase.id));
+      await screen.findByRole('tab', { name: 'Verifications' });
+
+      await waitFor(() =>
+        expect(
+          screen.getByRole('tab', { name: 'Verifications' }).getAttribute('aria-selected'),
+        ).toBe('true'),
+      );
     });
 
     it('shows the backups of a database without monitoring selected on the monitoring tab', async () => {

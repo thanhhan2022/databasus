@@ -18,6 +18,25 @@ afterEach(() => {
 });
 
 describe('Session', () => {
+  it('removes a token an earlier release stored when a reload keeps the live session', async () => {
+    localStorage.setItem('databasus_user_id', 'owner');
+    localStorage.setItem('databasus_user_token', 'old-bearer');
+    vi.resetModules();
+
+    const reloadedSession = await import('@/shared/auth/session');
+
+    expect(reloadedSession.getSessionSnapshot().userId).toBe('owner');
+    expect(localStorage.getItem('databasus_user_token')).toBeNull();
+  });
+
+  it('removes a token an earlier release stored when a sign-in completes', () => {
+    localStorage.setItem('databasus_user_token', 'old-bearer');
+
+    activateSession({ userId: 'owner' });
+
+    expect(localStorage.getItem('databasus_user_token')).toBeNull();
+  });
+
   it('keeps other subscriptions active when a disposer is repeated', () => {
     const firstObserver = vi.fn();
     const secondObserver = vi.fn();
@@ -26,7 +45,7 @@ describe('Session', () => {
 
     disposeFirst();
     disposeFirst();
-    activateSession({ token: 'current', userId: 'owner' });
+    activateSession({ userId: 'owner' });
 
     expect(firstObserver).not.toHaveBeenCalled();
     expect(secondObserver).toHaveBeenCalledOnce();
@@ -34,7 +53,7 @@ describe('Session', () => {
   });
 
   it('publishes one coherent transition when the active session is refused repeatedly', () => {
-    activateSession({ token: 'first', userId: 'first-owner' });
+    activateSession({ userId: 'first-owner' });
     const firstSession = getSessionSnapshot();
     const observer = vi.fn();
     const dispose = subscribeSession(observer);
@@ -42,13 +61,37 @@ describe('Session', () => {
     expect(invalidateSession(firstSession)).toBe(true);
     expect(invalidateSession(firstSession)).toBe(false);
     expect(observer).toHaveBeenCalledOnce();
-    expect(getSessionSnapshot()).toMatchObject({ token: undefined, userId: undefined });
+    expect(getSessionSnapshot()).toMatchObject({ userId: undefined });
 
     dispose();
   });
 
+  it('notifies once when a guard reads the new account before queued storage events', () => {
+    activateSession({ userId: 'owner' });
+    const observer = vi.fn();
+    const dispose = subscribeSession(observer);
+    const storage = { key: 'databasus_user_id', storageArea: localStorage };
+
+    try {
+      localStorage.setItem(storage.key, 'next');
+      const current = getSessionSnapshot();
+
+      window.dispatchEvent(
+        new StorageEvent('storage', { ...storage, oldValue: 'owner', newValue: null }),
+      );
+      window.dispatchEvent(
+        new StorageEvent('storage', { ...storage, oldValue: null, newValue: 'next' }),
+      );
+
+      expect(observer).toHaveBeenCalledOnce();
+      expect(getSessionSnapshot()).toBe(current);
+    } finally {
+      dispose();
+    }
+  });
+
   it('preserves preferences and clears account selection when a session is replaced', () => {
-    activateSession({ token: 'first', userId: 'first-owner' });
+    activateSession({ userId: 'first-owner' });
     const firstSession = getSessionSnapshot();
     localStorage.setItem('selected_workspace_id', 'old-workspace');
     localStorage.setItem('selectedDatabaseId_old-workspace', 'old-database');
@@ -61,7 +104,7 @@ describe('Session', () => {
     localStorage.setItem('lastVersionReload', '123');
     sessionStorage.setItem('databasus_oauth_sign_in_attempt', 'old-attempt');
 
-    activateSession({ token: 'second', userId: 'second-owner' });
+    activateSession({ userId: 'second-owner' });
     expect(invalidateSession(firstSession)).toBe(false);
 
     expect(localStorage.getItem('selected_workspace_id')).toBeNull();
@@ -79,22 +122,14 @@ describe('Session', () => {
   it('refuses abandoned completions when another intent or session takes ownership', () => {
     const abandoned = beginAuthIntent();
     abandonAuthIntent(abandoned);
-    expect(
-      acceptAuthSession({ intent: abandoned, session: { token: 'stale', userId: 'stale' } }),
-    ).toBe(false);
+    expect(acceptAuthSession({ intent: abandoned, session: { userId: 'stale' } })).toBe(false);
 
     const replaced = beginAuthIntent();
     const current = beginAuthIntent();
-    expect(
-      acceptAuthSession({ intent: replaced, session: { token: 'stale', userId: 'stale' } }),
-    ).toBe(false);
+    expect(acceptAuthSession({ intent: replaced, session: { userId: 'stale' } })).toBe(false);
 
-    expect(
-      acceptAuthSession({ intent: current, session: { token: 'current', userId: 'owner' } }),
-    ).toBe(true);
-    expect(
-      acceptAuthSession({ intent: current, session: { token: 'repeated', userId: 'owner' } }),
-    ).toBe(false);
+    expect(acceptAuthSession({ intent: current, session: { userId: 'owner' } })).toBe(true);
+    expect(acceptAuthSession({ intent: current, session: { userId: 'owner' } })).toBe(false);
   });
 
   it('resubscribes successfully after setup cleanup and setup', () => {
@@ -103,7 +138,7 @@ describe('Session', () => {
     dispose();
     const disposeAgain = subscribeSession(observer);
 
-    activateSession({ token: 'current', userId: 'owner' });
+    activateSession({ userId: 'owner' });
     expect(observer).toHaveBeenCalledOnce();
 
     disposeAgain();

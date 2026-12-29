@@ -20,6 +20,15 @@ const (
 	ConnErrCustomTablespaces        ConnectionErrorCode = "CUSTOM_TABLESPACES"
 	ConnErrSystemIdentifierMismatch ConnectionErrorCode = "SYSTEM_IDENTIFIER_MISMATCH"
 	ConnErrNoWalSwitchPrivilege     ConnectionErrorCode = "NO_WAL_SWITCH_PRIVILEGE"
+	// ConnErrNoSlotWalLimit marks a source without max_slot_wal_keep_size, where a slot left behind by
+	// a stopped Databasus keeps WAL until the source's disk is full.
+	ConnErrNoSlotWalLimit ConnectionErrorCode = "NO_SLOT_WAL_LIMIT"
+	// ConnErrPhysicalReplicationUnsupported marks a source whose service accepts no physical
+	// replication connections at all, so no setting the user controls can fix it.
+	ConnErrPhysicalReplicationUnsupported ConnectionErrorCode = "PHYSICAL_REPLICATION_UNSUPPORTED"
+	// ConnErrDocumentDBCollections marks a logical source whose backup would contain DocumentDB
+	// collections, which a restore brings back without the catalog that names them.
+	ConnErrDocumentDBCollections ConnectionErrorCode = "DOCUMENTDB_COLLECTIONS"
 )
 
 // ConnectionTestError carries a machine-readable Code for a classified connection failure. The
@@ -35,5 +44,10 @@ func (e *ConnectionTestError) Error() string {
 		return e.Message
 	}
 
+	return string(e.Code)
+}
+
+// GetConnectionFailure is the value of DatabaseConnectionFailure in the API.
+func (e *ConnectionTestError) GetConnectionFailure() string {
 	return string(e.Code)
 }

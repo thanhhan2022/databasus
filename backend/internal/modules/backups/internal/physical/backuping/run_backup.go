@@ -10,17 +10,20 @@ import (
 	"databasus-backend/internal/modules/backups/internal/config"
 	"databasus-backend/internal/modules/backups/internal/physical/catalog"
 	"databasus-backend/internal/modules/backups/internal/runcontext"
+	"databasus-backend/internal/modules/storages"
 )
 
 type backupRunOptions struct {
 	Backup         *catalog.Backup
+	AttemptCopy    *catalog.BackupCopy
 	IsCallNotifier bool
 }
 
 func (b *Backuper) runBackup(ctx context.Context, options backupRunOptions) {
+	ctx = storages.WithPrimaryWrites(ctx)
 	backup := options.Backup
 	logger := b.logger.With(slog.Any("backup_kind", backup.Kind))
-	backupCtx, isOpened := b.openBackupContext(ctx, logger, backup.DatabaseID)
+	backupCtx, isOpened := b.openBackupContext(ctx, logger, options.AttemptCopy, backup)
 	if !isOpened {
 		b.finalizeAsError(ctx, backup, catalog.BackupErrorPgBasebackupFailed, "failed to open backup context")
 		return
@@ -31,24 +34,29 @@ func (b *Backuper) runBackup(ctx context.Context, options backupRunOptions) {
 		Publication: config.PublicationFence{
 			Configs: b.configs,
 			Publication: config.StoragePublication{
-				DatabaseID: backup.DatabaseID,
-				StorageID:  backup.StorageID,
-				Generation: backup.StorageGeneration,
+				DatabaseID:      backup.DatabaseID,
+				ConfigStorageID: options.AttemptCopy.ConfigStorageID,
+				Generation:      backup.HistoryGeneration,
 			},
 		},
-		ExecutionClock: b.executionClock,
-		Clock:          b.clock,
-		Transactor:     b.transactor,
-		ClientTools:    b.clientTools,
-		SourceDB:       backupCtx.Source,
-		DatabaseName:   backupCtx.Database.Name,
-		StorageID:      backupCtx.Storage.ID,
-		FileStore:      b.storages,
-		Encryption:     catalog.BackupEncryption(backupCtx.Config.Encryption),
-		MasterKey:      backupCtx.MasterKey,
-		BackupRepo:     b.backupRepo,
-		HistoryRepo:    b.historyRepo,
-		Logger:         logger,
+		ExecutionClock:  b.executionClock,
+		Clock:           b.clock,
+		Transactor:      b.transactor,
+		ClientTools:     b.clientTools,
+		SourceDB:        backupCtx.Source,
+		DatabaseName:    backupCtx.Database.Name,
+		SourceClusterID: backup.SourceClusterID,
+		StorageID:       backupCtx.Storage.ID,
+		ConfigStorageID: options.AttemptCopy.ConfigStorageID,
+		FileStore:       b.storages,
+		Encryption:      catalog.BackupEncryption(backupCtx.Config.Encryption),
+		MasterKey:       backupCtx.MasterKey,
+		BackupRepo:      b.backupRepo,
+		HistoryRepo:     b.historyRepo,
+		Copies:          b.copies,
+		WriteIncidents:  b.writeIncidents,
+		ClusterAdopter:  b.clusterAdopter,
+		Logger:          logger,
 		ProgressListener: func(completedMb float64, elapsedMs int64) {
 			if err := b.backupRepo.UpdateProgress(ctx, backup.ID, completedMb, elapsedMs); err != nil {
 				logger.ErrorContext(ctx, "failed to update physical backup progress", slog.Any("error", err))
@@ -57,7 +65,12 @@ func (b *Backuper) runBackup(ctx context.Context, options backupRunOptions) {
 	}
 
 	var rawSizeMb *float64
-	execution := backupExecutionSpec{CommonBackupSpec: common, Backup: backup}
+	execution := backupExecutionSpec{
+		PrivateTempDir:   b.privateTempDir,
+		CommonBackupSpec: common,
+		Backup:           backup,
+		AttemptCopy:      options.AttemptCopy,
+	}
 	switch backup.Kind {
 	case catalog.BackupKindFull:
 		rawSizeMb = b.getSourceClusterSizeMb(ctx, logger, backupCtx.Source)
@@ -74,15 +87,11 @@ func (b *Backuper) runBackup(ctx context.Context, options backupRunOptions) {
 		parentRef, parentErr := b.resolveParentManifest(ctx, backup)
 		if parentErr != nil {
 			logger.ErrorContext(ctx, "failed to resolve parent manifest", slog.Any("error", parentErr))
-			b.finalizeAsChainBroken(ctx, backup, catalog.BackupErrorParentManifestMissing, parentErr.Error())
-			return
-		}
-
-		storageReader, storageErr := b.storages.GetStorageReader(ctx, backupCtx.Storage.ID)
-		if storageErr != nil {
-			logger.ErrorContext(ctx, "failed to open the storage of the parent manifest", slog.Any("error", storageErr))
-			b.finalizeAsError(ctx, backup, catalog.BackupErrorPgBasebackupFailed,
-				"failed to open the storage of the parent manifest")
+			if isParentChainBroken(parentErr) {
+				b.finalizeAsChainBroken(ctx, backup, catalog.BackupErrorParentManifestMissing, parentErr.Error())
+			} else {
+				b.finalizeAsError(ctx, backup, catalog.BackupErrorPgBasebackupFailed, parentErr.Error())
+			}
 			return
 		}
 
@@ -96,11 +105,14 @@ func (b *Backuper) runBackup(ctx context.Context, options backupRunOptions) {
 			slog.Any("parent_backup_id", parentRef.BackupID), slog.Any("storage_id", backupCtx.Storage.ID))
 
 		execution.ParentManifest = parentRef
-		execution.StorageReader = storageReader
 		execution.IncrementalCadence = incrementalCadence
 	}
 
 	backupResult := executeBackup(ctx, execution)
+	if backupResult.IsSuperseded {
+		logger.InfoContext(ctx, "physical backup superseded before file registration")
+		return
+	}
 
 	if backup.Kind == catalog.BackupKindIncremental &&
 		!errors.Is(context.Cause(ctx), runcontext.ErrBackupShutdown) &&
@@ -118,7 +130,16 @@ func (b *Backuper) runBackup(ctx context.Context, options backupRunOptions) {
 	}
 
 	if err := b.persistResult(ctx, backup, backupResult, rawSizeMb); err != nil {
+		if errors.Is(err, catalog.ErrIncrementalParentDeleted) {
+			logger.InfoContext(ctx, "physical incremental backup canceled because its parent backup was deleted")
+			return
+		}
+
 		logger.ErrorContext(ctx, "failed to persist physical result", slog.Any("error", err))
+		if errors.Is(err, catalog.ErrCompletedHandlerFailed) {
+			b.failUnpublished(ctx, backup, err)
+		}
+
 		return
 	}
 
@@ -129,5 +150,17 @@ func (b *Backuper) runBackup(ctx context.Context, options backupRunOptions) {
 
 	if options.IsCallNotifier {
 		b.sendBackupNotification(ctx, backupCtx.Config, backupCtx.Database, backup, backupResult)
+	}
+}
+
+// failUnpublished ends a backup whose completion handler rolled its publication back, so its row
+// does not stay running and block the next backups until a restart.
+func (b *Backuper) failUnpublished(ctx context.Context, backup *catalog.Backup, publicationErr error) {
+	backup.Status = catalog.BackupStatusError
+	backup.ErrorReason = nil
+	backup.FailMessage = new("the backup could not be published: " + publicationErr.Error())
+
+	if _, err := b.lifecycle.Fail(ctx, backup); err != nil {
+		b.logger.ErrorContext(ctx, "failed to fail an unpublished physical backup", slog.Any("error", err))
 	}
 }

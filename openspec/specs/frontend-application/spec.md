@@ -23,7 +23,7 @@ For the active session the application SHALL load the current user, instance set
 
 ### Requirement: Navigation preserves existing addresses and permission rules
 
-The application SHALL retain its existing root, sign-in callback and Google storage callback addresses and existing screen tabs, and SHALL expose section and resource addresses as defined by frontend-navigation. An unknown address SHALL resolve through the root to the default available destination. The selected workspace SHALL be validated against the current account's loaded workspaces; an unavailable remembered or explicitly addressed selection SHALL fall back to an available workspace or the existing empty-workspace experience, and the address SHALL identify the destination actually shown. Administrative screens SHALL be available only to instance administrators. Instance administrators SHALL retain the workspace capabilities granted by the workspace-access requirements, including when their explicit workspace role is viewer. Creating a workspace SHALL retain the existing instance-setting policy and select the created workspace's databases destination on success.
+The application SHALL retain its existing root, sign-in callback and Google storage callback addresses and existing screen tabs, and SHALL expose section and resource addresses as defined by frontend-navigation. An unknown address SHALL resolve through the root to the default available destination. The selected workspace SHALL be validated against the current account's loaded workspaces; an unavailable remembered or explicitly addressed selection SHALL fall back to an available workspace or the existing empty-workspace experience, and the address SHALL identify the destination actually shown. Administrative screens SHALL be available only to instance administrators. Instance administrators SHALL retain the workspace capabilities granted by the workspace-access requirements, including when their explicit workspace role is viewer. Creating a workspace SHALL retain the existing instance-setting policy. Ordinary workspace creation SHALL select the created workspace's databases destination on success. Workspace creation inline within Databasus backup configuration SHALL instead preserve the current settings page, its address, current workspace selection or absence of a selection, and the unfinished backup draft; the created workspace SHALL become available to that inline flow without navigating to its databases destination.
 
 #### Scenario: A remembered workspace is unavailable
 
@@ -49,8 +49,14 @@ The application SHALL retain its existing root, sign-in callback and Google stor
 
 #### Scenario: A workspace is created
 
-- **WHEN** a permitted user successfully creates a workspace
+- **WHEN** a permitted user successfully creates a workspace outside inline Databasus backup configuration
 - **THEN** that workspace's databases screen is selected and its address becomes current
+
+#### Scenario: A workspace is created inline in Databasus backup configuration
+
+- **WHEN** root admin successfully creates a workspace within the backup destination flow in global settings
+- **THEN** the settings page and its address, previous workspace selection or absence of one, and unfinished backup draft remain unchanged
+- **AND** the flow continues with storage creation in the new workspace without opening its databases screen
 
 ### Requirement: Presentation changes preserve the active screen
 
@@ -156,16 +162,164 @@ The main navigation SHALL distinguish the selected section with a solid backgrou
 - **WHEN** a user activates another section
 - **THEN** the selected presentation and the current-page state move to that section and leave the previous one
 
-### Requirement: The new-version link explains itself
+### Requirement: Installation type is available before and after sign-in
 
-On wide viewports, where the shell shows the running version, the shell SHALL show a small status dot that links to the latest release when a newer release exists. The link SHALL explain that a new version is available in a translated tooltip on pointer hover and keyboard focus, and SHALL have the same text as its accessible name.
+`GET /sign-in-options` and `GET /instance-settings` SHALL return the running installation's `installationType` regardless of telemetry. During an active session the interface SHALL use the `desktop-` or `server-` prefix from instance settings to determine the mode without an extra request.
 
-#### Scenario: A newer release exists
+#### Scenario: First registration and ordinary sign-in
 
-- **WHEN** the latest release is newer than the running version and the user hovers over or focuses the new-version link on a wide viewport
-- **THEN** the translated new-version explanation appears and the link leads to the latest release
+- **WHEN** a visitor without a session opens sign-in on `desktop-x64-windows`
+- **THEN** the public response includes `desktop-x64-windows` with the account existence and registration flags
+- **AND** the interface uses the account and registration flags to offer first registration or sign-in
+
+#### Scenario: Reload after sign-in
+
+- **WHEN** a user with an active session opens `server-arm64-helm` with reporting disabled
+- **THEN** settings contain `server-arm64-helm` and the interface recognizes the server without requesting sign-in options
+
+#### Scenario: Transfer to a different installation
+
+- **WHEN** the user reloads after restoring Desktop data on a server
+- **THEN** the interface receives the running server type regardless of where the backup was made
+
+### Requirement: The full installation type appears below the version
+
+At widths where the main interface displays the version, it SHALL show the full `installationType` from current settings in the lower left corner. The wide sidebar SHALL extend to the bottom edge. Show the version, mode, method and architecture on four compact, left-aligned lines in the same font without clipping or overlap. When an update is available, a green dot SHALL appear immediately after the architecture. The dot pulses gently unless reduced motion is enabled.
+
+#### Scenario: Desktop without container configuration
+
+- **WHEN** the interface receives `desktop-x64-windows` or `desktop-arm64-deb` without container configuration
+- **THEN** it displays `desktop`, `windows`, `x64` or `desktop`, `deb`, `arm64` on separate lines
+
+#### Scenario: Installation type tooltip
+
+- **WHEN** a user hovers over any installation detail
+- **THEN** no installation tooltip appears
+- **AND** if an update is available, the update card opens with a localized heading announcing the new version
+
+#### Scenario: Server on a different architecture
+
+- **WHEN** an x64 browser opens `server-arm64-helm` with reporting disabled
+- **THEN** the label reads `server`, `helm`, `arm64` on separate lines
+- **AND** after switching to `server-x64-docker` and reloading, the same lines show `server`, `docker`, `x64`
+
+#### Scenario: Settings pending or unavailable
+
+- **WHEN** the initial settings response is delayed or fails
+- **THEN** the application leaves all three installation rows empty without showing a default, a previous session value or `unknown`
+- **AND** a successful retry displays the full type without an additional request
+
+#### Scenario: Update available
+
+- **WHEN** an update is available on `server-x64-docker` in a wide window
+- **THEN** all four lines form one accessible control with the green dot after `x64`
+- **AND** the version and installation details use the same font size
+- **AND** without an update only the version and full type appear
+
+#### Scenario: Narrow window
+
+- **WHEN** the viewport is 320 CSS pixels wide and an update is available
+- **THEN** the version, installation type and update control are hidden
+
+### Requirement: Installation type is read-only
+
+The server SHALL preserve access rules for instance settings. Successful `PUT /instance-settings` responses SHALL include the same `installationType` as reads. Clients cannot change it through settings. Public sign-in options SHALL NOT expose Databasus backup flags, mail settings or database information. The `GET /system/version` contract stays unchanged.
+
+#### Scenario: Administrator saves settings
+
+- **WHEN** an administrator changes registration permissions on `desktop-arm64-rpm`
+- **THEN** the request requires no installation type and both the response and subsequent read contain `desktop-arm64-rpm`
+- **AND** saving preserves the running mode
+
+#### Scenario: Administrator supplies a different type
+
+- **GIVEN** external registration is closed on `server-x64-docker`
+- **WHEN** an administrator sends an otherwise valid `PUT /instance-settings` opening registration with an extra field `installationType=desktop-x64-windows`
+- **THEN** the server ignores the extra field and returns 200 with registration open and `installationType=server-x64-docker`
+- **AND** the next `GET /instance-settings` confirms both values
+
+#### Scenario: Request without a session
+
+- **WHEN** a visitor requests sign-in options and instance settings
+- **THEN** only `installationType` among the new fields is public and the settings request returns 401
+
+#### Scenario: Agent version check
+
+- **WHEN** an agent requests the server version
+- **THEN** the response keeps its original format without `installationType`
+
+### Requirement: Explore an update from the footer
+
+Browser release builds SHALL check for newer stable releases at startup and hourly, even while hidden. Installed Desktop SHALL use its background downloader's result. On wide screens the entire four-line footer including the dot SHALL open an interactive popover on hover, focus or activation. The accessible name SHALL include the version and localized update message. The popover SHALL show that message as its heading and omit notes, release links and interruption warnings.
+
+#### Scenario: A newer release publishes while the session stays open
+
+- **WHEN** a background check detects a newer release while the tab or window is hidden
+- **THEN** the update appears without reloading or bringing the window forward
 
 #### Scenario: No newer release exists
 
-- **WHEN** the running version is the latest release, the application runs as a development build, or the release lookup fails
-- **THEN** no new-version link is shown
+- **WHEN** the running version is current or newer, the build is for development, or no valid release has been obtained
+- **THEN** the version has no dot or update action and navigation remains usable
+
+#### Scenario: Use the popover with a pointer
+
+- **WHEN** the user hovers over any footer line or the dot and moves into the popover
+- **THEN** it stays open across the gap and while the user moves, scrolls or uses its controls
+- **AND** leaving both areas without keyboard focus inside, or clicking outside, dismisses it without navigating
+
+#### Scenario: Use the popover without hovering
+
+- **WHEN** the user taps the row or reaches it by keyboard
+- **THEN** the popover opens without taking over the screen and its actions are reachable by keyboard
+- **AND** Escape closes it and returns focus to the version row without reopening the popover
+- **AND** Enter or Space on the focused row opens it again
+
+#### Scenario: Wait for the installation type
+
+- **WHEN** settings are pending or unavailable
+- **THEN** disable the update button and keep the popover closed until the current installation is known
+
+### Requirement: Follow Desktop download progress
+
+The popover SHALL show live background download progress and replace it with a single “Update now” action when the current installer is ready. It MUST NOT offer cancellation, postponement, a download preference or a second confirmation.
+
+#### Scenario: Reopen during download
+
+- **WHEN** the user opens the popover during a transfer with a known size
+- **THEN** show a spinner, a progress bar and a percentage based on bytes received, including progress made while closed
+- **AND** switching language updates the labels without resetting progress
+
+#### Scenario: Install from the popover
+
+- **WHEN** the download becomes ready while the popover is open
+- **THEN** replace progress with only “Update now”
+- **AND** one activation opens the package even during a backup or restore
+- **AND** the button shows a loading indicator and prevents repeat activation while the OS handles the request
+
+#### Scenario: The package cannot be prepared
+
+- **WHEN** the matching installer is unavailable, the transfer fails or the local updater cannot run
+- **THEN** explain that automatic download is unavailable and offer one manual download link to the official Desktop installers in place of “Update now”
+
+#### Scenario: The installer cannot open
+
+- **WHEN** the OS fails to open the downloaded package
+- **THEN** offer “Show in folder” for that file in place of “Update now”
+
+### Requirement: Copy server upgrade instructions
+
+The server popover SHALL show commands for the current method and the copyable prompt “AI, please upgrade my Databasus to the latest version.” An accessible copy icon inside each field SHALL copy only its own block, report success or failure and leave the text selectable. Omit explanatory prose. It MUST NOT run commands, submit the prompt or expose local credentials.
+
+#### Scenario: Docker or Compose
+
+- **WHEN** the installation reports Docker
+- **THEN** show Docker and Docker Compose commands together separated by a translated “or”, followed by the AI prompt
+- **AND** the Docker block copies only `docker pull databasus/databasus:latest`
+- **AND** the Compose example runs `docker compose up -d --pull always databasus`
+
+#### Scenario: Helm
+
+- **WHEN** the installation reports Helm
+- **THEN** show a Helm upgrade command with the target version and preserved values, followed by the AI prompt
+- **AND** omit Docker instructions and local installation actions

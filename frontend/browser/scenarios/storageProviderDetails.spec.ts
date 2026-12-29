@@ -35,7 +35,14 @@ for (const context of visualContexts) {
         httpFixtures.length,
         ...applicationFixtures().filter((fixture) => fixture.path !== '/storages'),
       );
+      const diagnostic = 'InvalidArgument: ' + 'x'.repeat(250);
       httpFixtures.push(
+        apiResponse({
+          method: 'post',
+          path: '/storage-tests',
+          status: 200,
+          body: { isConnected: false, multipartStage: 'COMPLETE', error: diagnostic },
+        }),
         apiResponse({ method: 'get', path: '/storages', status: 200, body: { items: [storage] } }),
         apiResponse({ method: 'get', path: '/storages/{storageId}', status: 200, body: storage }),
       );
@@ -93,6 +100,25 @@ for (const context of visualContexts) {
         ).not.toHaveAttribute('aria-invalid', 'true');
       }
       if (provider.settings.type === 'S3') {
+        const days = page.getByLabel(dictionary.storages.lock.label, { exact: true });
+        await days.pressSequentially('1e');
+        await days.blur();
+        await expect(days).toHaveValue('1');
+        await expect(testConnection).toBeEnabled();
+        await days.fill('0');
+        await expect(
+          page.getByText(dictionary.storages.lock.invalid, { exact: true }),
+        ).toBeVisible();
+        await expect(testConnection).toBeDisabled();
+        await expect(
+          page.getByRole('button', { name: dictionary.common.actions.save, exact: true }),
+        ).toHaveCount(0);
+        await days.clear();
+        await expect(page.getByText(dictionary.storages.lock.invalid, { exact: true })).toHaveCount(
+          0,
+        );
+        await expect(testConnection).toBeEnabled();
+
         const storageClass = page.getByRole('combobox', {
           name: dictionary.storages.fields.storageClass,
           exact: true,
@@ -103,6 +129,35 @@ for (const context of visualContexts) {
 
       if (context.width === 320) {
         await enlargeText(page.getByRole('main'));
+        if (provider.settings.type === 'S3') {
+          const endpoint = page.getByLabel(dictionary.storages.fields.endpoint, { exact: true });
+          const savedEndpoint = await endpoint.inputValue();
+
+          await endpoint.fill('gateway.example.com/s3//');
+
+          const correction = page.getByText(dictionary.storages.edit.s3.invalidPath);
+          await expect(correction).toBeVisible();
+
+          await enlargeText(correction);
+
+          await expect(endpoint).toBeFocused();
+          expect(
+            await correction.evaluate((element) => element.scrollWidth <= element.clientWidth),
+          ).toBe(true);
+          await assertAccountReflow(page.getByRole('main'));
+
+          await endpoint.fill(savedEndpoint);
+
+          await expect(correction).toHaveCount(0);
+
+          const lock = dictionary.storages.lock;
+          await page.getByLabel(lock.label, { exact: true }).fill('30');
+          await testConnection.click();
+          await expect(page.getByRole('dialog')).toHaveCount(0);
+          await expect(page.getByText(dictionary.storages.multipart.complete)).toBeVisible();
+          await expect(page.getByText(diagnostic)).toBeVisible();
+          await enlargeText(page.getByRole('alert').filter({ hasText: diagnostic }));
+        }
         if (provider.settings.type === 'AZURE_BLOB') {
           const field =
             provider.settings.authMethod === 'CONNECTION_STRING'

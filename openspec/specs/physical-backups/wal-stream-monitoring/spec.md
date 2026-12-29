@@ -129,7 +129,7 @@ Databasus SHALL delete samples older than 7 days at least once an hour, whether 
 
 ### Requirement: Only users who can view the database can read its WAL stream statistics
 
-The WAL stream statistics of a database and the current values of its WAL stream SHALL be returned only to an authenticated user who can view that database. A user who is neither a member of the database's workspace nor an instance admin SHALL get `404` with `code` `not_found`, the same answer as for a database that does not exist. A request without a valid session SHALL get `401` with `code` `unauthenticated`. The statistics and the current values SHALL contain no connection details, credentials, error messages from the source or WAL contents.
+The WAL stream statistics of a database and the current values of its WAL stream SHALL be returned only to a user authenticated under `api-http-server` who can view that database. A user who is neither a member of the database's workspace nor an instance admin SHALL get `404` with `code` `not_found`, the same answer as for a database that does not exist. An unauthenticated request SHALL get `401` with `code` `unauthenticated`. The statistics and the current values SHALL contain no connection details, credentials, error messages from the source or WAL contents.
 
 #### Scenario: Member of the database's workspace
 
@@ -681,11 +681,11 @@ A refresh SHALL keep the previous content on screen until the new content arrive
 
 ### Requirement: The statistics state what the backups can restore
 
-The statistics SHALL state the latest moment to which the database's backups can restore it at the time of the request. That moment SHALL be the latest confirmed explicit PITR target. A latest restore without a target may also apply the final transaction that confirms this boundary. Archived WAL on a timeline above 1 SHALL extend recovery only after that timeline's verified history is published under the current backup storage selection. Timeline 1 needs no history file. Without required history, the latest restorable moment SHALL be the newest completed backup's completion time, and each completed backup opens only its own completion point rather than a stretch through subsequent WAL. These values SHALL use the same prerequisite as restore token issuance and restore downloads.
+The statistics SHALL state the latest moment to which the database's backups can restore it at the time of the request. That moment SHALL be the latest confirmed explicit PITR target. A latest restore without a target may also apply the final transaction that confirms this boundary. Archived WAL on a timeline above 1 SHALL extend recovery only after that timeline's verified history is published and has a stored copy in any storage. Timeline 1 needs no history. Without required history, the latest restorable moment SHALL be the newest completed backup's completion time, and each completed backup opens only its own completion point rather than a stretch through subsequent WAL. These values SHALL use the same prerequisite as restore token issuance and restore set downloads. The statistics SHALL also state the same moment for each storage of the list, computed only from the copies in that storage, by the rule of the requirement "The statistics say how far each storage can restore" in `physical-backup-copies`.
 
-That moment starts from the newest completed backup of the newest chain, full or incremental, and, when the history prerequisite is satisfied, extends through the WAL that follows that backup without a gap. With eligible WAL after that backup, complete COMMIT or ABORT records in the selected timeline's contiguous published run SHALL confirm the upper bound. Because inclusive time recovery stops before a transaction strictly later than the target, this bound SHALL be one microsecond before the latest confirming source timestamp, never earlier than the completed-backup anchor. Receipt or upload time SHALL NOT extend it. A segment without timestamp evidence SHALL preserve the previously confirmed bound. Source time SHALL use the maximum trusted transaction timestamp even when timestamps decrease in WAL order. Without eligible WAL after that backup, it is the backup's completion time. When no full backup has completed, the statistics SHALL state that no moment can be restored yet.
+That moment starts from the newest completed backup of the newest chain, full or incremental, and, when the history prerequisite is satisfied, extends through the WAL that follows that backup without a gap. With eligible WAL after that backup, complete COMMIT or ABORT records in the selected timeline's contiguous published run SHALL confirm the upper bound. Because inclusive time recovery stops before a transaction strictly later than the target, this bound SHALL be one microsecond before the latest confirming source timestamp, never earlier than the completed-backup anchor. Receipt or upload time SHALL NOT extend it. A segment without timestamp evidence SHALL preserve the previously confirmed bound. Source time SHALL use the maximum trusted transaction timestamp even when timestamps decrease in WAL order. Without eligible WAL after that backup, the moment is the backup's completion time. When no full backup has completed, the statistics SHALL state that no moment can be restored yet.
 
-The statistics SHALL also state the stretches of time the newest chain can restore to, oldest first. When the history prerequisite is satisfied, each completed backup of that chain, full or incremental, opens a stretch from its completion time to the moment the WAL after it reaches without a gap, by the same rule as above. Stretches that overlap or touch SHALL be merged. A WAL segment that is still being uploaded SHALL end a stretch like a gap. The last stretch SHALL end at the latest restorable moment. Without a completed full backup, the list SHALL be empty.
+The statistics SHALL also state the stretches of time the newest chain can restore to, oldest first. When the history prerequisite is satisfied, each completed backup of that chain, full or incremental, opens a stretch from its completion time to the moment the WAL after it reaches without a gap, by the same rule as above. Stretches that overlap or touch SHALL be merged. A WAL segment without a `STORED` copy in any storage, including a segment that is still being uploaded, SHALL end a stretch like a gap. The last stretch SHALL end at the latest restorable moment. Without a completed full backup, the list SHALL be empty.
 
 #### Scenario: Streaming without gaps
 
@@ -732,6 +732,21 @@ The statistics SHALL also state the stretches of time the newest chain can resto
 - **THEN** the latest restorable moment is 14:02
 - **AND** restorable stretches do not extend through subsequent WAL
 - **AND** a latest restore reaches 14:02 as well
+
+#### Scenario: A segment stored only in a secondary storage
+
+- **WHEN** the history prerequisite is satisfied, and for the list A, B one segment after the newest backup is `STORED` only in B while the others are `STORED` in A
+- **THEN** the overall stretch does not break at that segment, and the following WAL also confirms the latest restorable moment
+
+#### Scenario: A segment with no stored copy in any storage
+
+- **WHEN** the history prerequisite is satisfied, and one segment after the newest backup has copies in A and B that are `PENDING` or `FAILING`
+- **THEN** the overall stretch ends before that segment, as it does at a gap
+
+#### Scenario: Timeline 2 history stored only in a secondary storage
+
+- **WHEN** the newest backup completed on timeline 2, the history of timeline 2 is `STORED` only in B, and the subsequent WAL is `STORED` in A
+- **THEN** coverage extends through that WAL as if the history were stored in A
 
 #### Scenario: History publication enables existing WAL coverage
 
@@ -983,7 +998,7 @@ While a full backup request runs, switching the interface language or receiving 
 
 ### Requirement: WAL identity refusal is a persistent broken-stream reason
 
-While WAL streaming is enabled, a known mismatch between the actual WAL source and the saved system identifier SHALL produce health level `BROKEN` with reason `SYSTEM_IDENTIFIER_MISMATCH` through existing WAL statistics. The reason SHALL remain observable after a streamer exits, during later startup attempts, and across an ordinary Databasus restart until a verified session against the expected cluster begins streaming. A known mismatch SHALL take priority over collecting-data grace periods and SHALL NOT require two periodic samples before becoming visible.
+While WAL streaming is enabled, a known mismatch between the actual WAL source and the saved system identifier SHALL produce health level `BROKEN` with reason `SYSTEM_IDENTIFIER_MISMATCH` through existing WAL statistics. The reason SHALL remain observable after a streamer exits, during later startup attempts, and across an ordinary Databasus restart until a verified session against the expected cluster begins streaming or Databasus adopts a new source cluster. A known mismatch SHALL take priority over collecting-data grace periods and SHALL NOT require two periodic samples before becoming visible.
 
 The live receiver SHALL NOT be reported as running merely because its process was started; its source session must first be verified and have entered WAL streaming. An unrelated SQL connection reaching the expected source SHALL NOT clear a mismatch observed on the WAL connection. Uploading legitimate old queued WAL or recording a periodic sample SHALL NOT clear it either.
 
@@ -1010,7 +1025,7 @@ The live receiver SHALL NOT be reported as running merely because its process wa
 
 #### Scenario: Verified WAL reception resumes
 
-- **WHEN** a session against the saved identity successfully enters WAL streaming
+- **WHEN** a session against the saved identity, including the identity of a newly adopted source cluster, successfully enters WAL streaming
 - **THEN** the mismatch reason is cleared
 - **AND** normal monitoring determines stream health from then on
 
@@ -1026,9 +1041,15 @@ The live receiver SHALL NOT be reported as running merely because its process wa
 - **THEN** disabling does not discard the unresolved refusal
 - **AND** monitoring reports `NOT_STREAMING` while disabled and retains the refusal across restart and re-enable until verified reception resumes
 
+#### Scenario: An upgraded cluster is adopted
+
+- **WHEN** the address reaches a cluster of another supported PostgreSQL major and Databasus adopts it as the new source cluster
+- **THEN** adoption clears a mismatch recorded by an earlier refusal, such as one of a PostgreSQL 16 cluster, and the statistics do not report `SYSTEM_IDENTIFIER_MISMATCH`
+- **AND** until a session against the adopted identity enters WAL streaming, stream health follows the normal startup rules
+
 ### Requirement: Identity diagnostics identify the refusal and the recovery action
 
-Existing WAL diagnostics and enabled chain-failure notifications SHALL identify a source identity refusal consistently as `SYSTEM_IDENTIFIER_MISMATCH`. Operator guidance SHALL explain that the configured address must again reach the original cluster and that the next verified attempt can resume reception. Diagnostics SHALL NOT recommend accepting a new identifier, discarding the original archive or rebuilding a slot on the unrelated cluster. Connection secrets SHALL NOT appear in diagnostics. Existing notification configuration and throttling SHALL continue to apply.
+Existing WAL diagnostics and enabled chain-failure notifications SHALL identify a source identity refusal consistently as `SYSTEM_IDENTIFIER_MISMATCH`. Operator guidance SHALL explain that the configured address must again reach the original cluster and that the next verified attempt can resume reception. Diagnostics SHALL NOT recommend accepting a new identifier, discarding the original archive or rebuilding a slot on the unrelated cluster. Connection secrets SHALL NOT appear in diagnostics. Existing notification configuration and throttling SHALL continue to apply. The chain-failure notification for a cluster of another major that physical backups do not support SHALL name the version found and the supported versions.
 
 #### Scenario: Operator inspects a refused stream
 
@@ -1039,3 +1060,8 @@ Existing WAL diagnostics and enabled chain-failure notifications SHALL identify 
 
 - **WHEN** an identity refusal stops reception and the database enables chain-failure notifications
 - **THEN** its existing notification channel receives the identity refusal and recovery guidance under existing throttling rules
+
+#### Scenario: A refused cluster of an unsupported major
+
+- **WHEN** the address of a physical database on PostgreSQL 17 reaches a PostgreSQL 16 cluster and the database enables chain-failure notifications
+- **THEN** its notification channel receives the identity refusal naming version 16 and the PostgreSQL versions physical backups support

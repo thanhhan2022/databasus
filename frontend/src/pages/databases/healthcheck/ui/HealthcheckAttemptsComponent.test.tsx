@@ -31,6 +31,7 @@ const config: ApiComponents['schemas']['HealthcheckConfig'] = {
   intervalMinutes: 1,
   failedAttemptsBeforeUnavailable: 3,
   attemptRetentionDays: 7,
+  shouldConfirmEnabling: false,
 };
 const attempt = (
   id: string,
@@ -388,7 +389,7 @@ describe('HealthcheckAttemptsComponent', () => {
     async ({ buildAnswer }) => {
       const configCall = vi.spyOn(healthcheckConfigApi, 'getHealthcheckConfig');
       const heldConfig = createPendingApiResponse();
-      activateSession({ token: 'first-token', userId: 'first-user' });
+      activateSession({ userId: 'first-user' });
       mockServer.use(
         http.get(`*${API_BASE_PATH}/healthcheck-configs/${database.id}`, () => heldConfig.response),
       );
@@ -414,7 +415,7 @@ describe('HealthcheckAttemptsComponent', () => {
     async ({ buildAnswer }) => {
       const attemptsCall = vi.spyOn(healthcheckAttemptApi, 'getAttemptsByDatabase');
       const heldLoad = createPendingApiResponse();
-      activateSession({ token: 'first-token', userId: 'first-user' });
+      activateSession({ userId: 'first-user' });
       mockServer.use(
         mockApi.get('/healthcheck-configs/{databaseId}', 200, config),
         http.get(attemptsPath, () => heldLoad.response),

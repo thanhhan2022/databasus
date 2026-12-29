@@ -37,7 +37,13 @@ const STORAGE_ID = 'storage-id';
 const config: BackupConfig = {
   cleanup: { pendingFileCount: 0, failedFileCount: 0 },
   databaseId: database.id,
-  storageId: STORAGE_ID,
+  storages: [
+    {
+      storageId: STORAGE_ID,
+      sync: { storedBackupCount: 0, pendingBackupCount: 0, failingBackupCount: 0 },
+    },
+  ],
+  completedBackupCount: 0,
   isBackupsEnabled: true,
   encryption: 'NONE',
   settings: {
@@ -77,6 +83,7 @@ const buildBackup = (change: Partial<PhysicalBackupListItem> = {}): PhysicalBack
   startLsn: '0/10000000',
   stopLsn: '1/0',
   hasGapBefore: false,
+  copies: [],
   sizeMb: 111,
   createdAt: '2026-10-27T10:00:00Z',
   ...change,
@@ -346,7 +353,7 @@ describe('PhysicalBackupsComponent', () => {
       },
       {
         condition: 'backups are on and no storage is named',
-        change: { isBackupsEnabled: true, storageId: null },
+        change: { isBackupsEnabled: true, storages: [] },
       },
     ])('disables the start and says what it needs when $condition', async ({ change }) => {
       declareListedBackups();
@@ -523,24 +530,30 @@ describe('PhysicalBackupsComponent', () => {
       expect(screen.getAllByText(REFUSAL)).toHaveLength(1);
     });
 
-    it('reports a refused delete once, keeps the rows and leaves the action usable', async () => {
-      const showAlert = await renderListedBackup('COMPLETED');
-      server.use(
-        mockApi.delete('/physical-backups/{backupId}', 403, buildProblem('permission_denied', 403)),
-      );
+    it.each([
+      [403, 'permission_denied', REFUSAL],
+      [409, 'backup_deletion_blocked', DICTIONARIES.en.errors.backupDeletionBlocked],
+    ] as const)(
+      'with %i reports a refused delete once, keeps the rows and leaves the action usable',
+      async (status, code, message) => {
+        const showAlert = await renderListedBackup('COMPLETED');
+        server.use(
+          mockApi.delete('/physical-backups/{backupId}', status, buildProblem(code, status)),
+        );
 
-      await clickDeleteAndConfirm();
+        await clickDeleteAndConfirm();
 
-      expect(await screen.findAllByText(REFUSAL)).toHaveLength(1);
-      expect(screen.getAllByText('111 MB').length).toBeGreaterThan(0);
-      expect(showAlert).not.toHaveBeenCalled();
-      await waitFor(() =>
-        expect((getRowAction(listCopy.actions.deleteBackup) as HTMLButtonElement).disabled).toBe(
-          false,
-        ),
-      );
-      expect(screen.getAllByText(REFUSAL)).toHaveLength(1);
-    });
+        expect(await screen.findAllByText(message)).toHaveLength(1);
+        expect(screen.getAllByText('111 MB').length).toBeGreaterThan(0);
+        expect(showAlert).not.toHaveBeenCalled();
+        await waitFor(() =>
+          expect((getRowAction(listCopy.actions.deleteBackup) as HTMLButtonElement).disabled).toBe(
+            false,
+          ),
+        );
+        expect(screen.getAllByText(message)).toHaveLength(1);
+      },
+    );
 
     const declareHeldAnswer = () => {
       const heldAnswer = createPendingApiResponse();
@@ -610,7 +623,7 @@ describe('PhysicalBackupsComponent', () => {
     it.each(HELD_ACTIONS)(
       'shows nothing when a refused $action answers after the session changed',
       async ({ status, apiMethod, press }) => {
-        activateSession({ token: 'first-token', userId: 'first-user' });
+        activateSession({ userId: 'first-user' });
         const showAlert = await renderListedBackup(status);
         const heldAnswer = declareHeldAnswer();
         const actionCall = vi.spyOn(physicalBackupsApi, apiMethod);
@@ -672,7 +685,7 @@ describe('PhysicalBackupsComponent', () => {
     it.each(HELD_ACTIONS.filter(({ action }) => action !== 'start'))(
       'requests no list and clears protected rows when an accepted $action answers after the session changed',
       async (heldAction) => {
-        activateSession({ token: 'first-token', userId: 'first-user' });
+        activateSession({ userId: 'first-user' });
         const { heldAnswer, listCall, actionCall } = await renderAcceptedAction(heldAction);
 
         act(() => {
@@ -973,5 +986,238 @@ describe('PhysicalBackupsComponent usage', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitForCondition(() => expect(requestCount).toBe(2));
+  });
+});
+
+describe('PhysicalBackupsComponent copy marks', () => {
+  const listedStorages = [
+    { id: 'archive-id', name: 'Archive' },
+    { id: 'offsite-id', name: 'Offsite' },
+    { id: 'cold-id', name: 'Cold' },
+  ];
+
+  const serveList = (storageIds: string[], items: PhysicalBackupListItem[]) =>
+    server.use(
+      mockApi.get('/backup-configs/{databaseId}', 200, {
+        ...config,
+        storages: storageIds.map((storageId) => ({
+          storageId,
+          sync: { storedBackupCount: 0, pendingBackupCount: 0, failingBackupCount: 0 },
+        })),
+      }),
+      mockApi.get('/storages', 200, {
+        items: listedStorages.map((storage) => ({
+          ...storage,
+          workspaceId: database.workspaceId,
+          settings: { type: 'LOCAL' as const },
+        })),
+      }),
+      mockApi.get('/physical-backups', 200, { items, totalUsageMb: 0 }),
+    );
+
+  const getMarkNamesOfRow = (rowText: string) =>
+    within(
+      screen
+        .getAllByRole('row')
+        .find((row) => within(row).queryByText(rowText, { exact: false }) !== null)!,
+    )
+      .queryAllByRole('img')
+      .map((mark) => mark.getAttribute('aria-label'));
+
+  it('marks a full backup with one mark per listed storage in list order and names each storage and state', async () => {
+    serveList(
+      ['archive-id', 'offsite-id', 'cold-id'],
+      [
+        buildBackup({
+          copies: [
+            { storageId: 'cold-id', status: 'FAILING' },
+            { storageId: 'archive-id', status: 'STORED' },
+            { storageId: 'offsite-id', status: 'PENDING' },
+          ],
+        }),
+      ],
+    );
+    renderDatabasePage();
+
+    await screen.findAllByRole('img', { name: 'Stored in Archive' });
+
+    expect(getMarkNamesOfRow('111 MB')).toEqual([
+      'Stored in Archive',
+      'Waiting to be copied to Offsite',
+      'Copying to Cold fails and is retried',
+    ]);
+    expect(screen.getAllByRole('img', { name: /Archive|Offsite|Cold/ })).toHaveLength(6);
+  });
+
+  it('marks a WAL range with the folded state of its segments in each listed storage', async () => {
+    serveList(
+      ['archive-id', 'offsite-id'],
+      [
+        buildBackup({
+          id: 'wal-range',
+          type: 'WAL',
+          fromWalFilename: '000000010000000000000010',
+          toWalFilename: '0000000100000000000000FF',
+          walSegmentsCount: 240,
+          copies: [
+            { storageId: 'archive-id', status: 'STORED' },
+            { storageId: 'offsite-id', status: 'PENDING' },
+          ],
+        }),
+      ],
+    );
+    renderDatabasePage();
+
+    await screen.findAllByRole('img', { name: 'Stored in Archive' });
+
+    expect(screen.getAllByRole('img', { name: 'Waiting to be copied to Offsite' })).toHaveLength(2);
+  });
+
+  it('shows no marks on a running full backup', async () => {
+    serveList(
+      ['archive-id', 'offsite-id'],
+      [
+        buildBackup({
+          id: 'running-backup',
+          status: 'IN_PROGRESS',
+          copies: [{ storageId: 'archive-id', status: 'PENDING' }],
+        }),
+        buildBackup({ copies: [{ storageId: 'archive-id', status: 'STORED' }] }),
+      ],
+    );
+    renderDatabasePage();
+
+    await screen.findAllByRole('img', { name: 'Stored in Archive' });
+
+    expect(screen.getAllByRole('img', { name: /Archive|Offsite/ })).toHaveLength(2);
+    expect(screen.queryAllByRole('img', { name: 'Waiting to be copied to Archive' })).toHaveLength(
+      0,
+    );
+  });
+
+  it('shows no marks when the list has one storage', async () => {
+    serveList(
+      ['archive-id'],
+      [buildBackup({ copies: [{ storageId: 'archive-id', status: 'STORED' }] })],
+    );
+    renderDatabasePage();
+
+    await waitFor(() => expect(screen.getAllByText('111 MB')).toHaveLength(2));
+
+    expect(screen.queryAllByRole('img', { name: /^Stored in / })).toHaveLength(0);
+  });
+});
+
+describe('PhysicalBackupsComponent restore verification', () => {
+  const verifyCopy = physicalListCopy.verifyRestore;
+  const VERIFY_ACTION = physicalListCopy.actions.verifyRestore;
+
+  const startedVerification = {
+    id: 'verification-id',
+    databaseId: database.id,
+    method: 'PHYSICAL' as const,
+    backupId: null,
+    trigger: 'MANUAL' as const,
+    status: 'PENDING' as const,
+    attemptCount: 1,
+    createdAt: '2026-10-27T10:00:00Z',
+  };
+
+  const serveListedRows = (rows: PhysicalBackupListItem[]) => {
+    const startedSubjects: unknown[] = [];
+    server.use(
+      mockApi.get('/backup-configs/{databaseId}', 200, config),
+      mockApi.get('/physical-backups', 200, { items: rows, totalUsageMb: 10 }),
+      http.post(`*${API_BASE_PATH}/verifications`, async ({ request }) => {
+        startedSubjects.push(await request.json());
+
+        return HttpResponse.json(startedVerification, { status: 202 });
+      }),
+    );
+
+    return startedSubjects;
+  };
+
+  const renderList = (isCanManageDBs = true) => {
+    const onNavigateToVerifications = vi.fn();
+    renderScreen(
+      <PhysicalBackupsComponent
+        database={database}
+        isCanManageDBs={isCanManageDBs}
+        onNavigateToVerifications={onNavigateToVerifications}
+      />,
+    );
+
+    return onNavigateToVerifications;
+  };
+
+  const walRange = buildBackup({
+    id: 'wal-range',
+    type: 'WAL',
+    fromWalFilename: '000000010000000000000010',
+    toWalFilename: '000000010000000000000012',
+    walSegmentsCount: 3,
+    lastWalSegmentId: 'last-wal-segment',
+  });
+
+  it('starts the verification of a completed incremental, reports it and opens the Verifications tab', async () => {
+    const startedSubjects = serveListedRows([
+      buildBackup({ id: 'incremental-backup', type: 'INCREMENTAL' }),
+    ]);
+    const onNavigateToVerifications = renderList();
+    await screen.findAllByText('111 MB');
+
+    fireEvent.click(getRowAction(VERIFY_ACTION));
+    expect(await screen.findByText(/with its chain into a temporary cluster/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: verifyCopy.queue }));
+
+    expect(await screen.findByText(verifyCopy.queued)).toBeTruthy();
+    expect(onNavigateToVerifications).toHaveBeenCalledTimes(1);
+    expect(startedSubjects).toEqual([{ backupId: 'incremental-backup' }]);
+  });
+
+  it('starts the verification of a WAL range with its last segment after the confirmation names the last restorable moment', async () => {
+    const startedSubjects = serveListedRows([walRange]);
+    const onNavigateToVerifications = renderList();
+    await screen.findAllByRole('button', { name: VERIFY_ACTION });
+
+    fireEvent.click(getRowAction(VERIFY_ACTION));
+    expect(await screen.findByText(/to the last restorable moment of this WAL range/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: verifyCopy.queue }));
+
+    await waitFor(() => expect(onNavigateToVerifications).toHaveBeenCalledTimes(1));
+    expect(startedSubjects).toEqual([{ walSegmentId: 'last-wal-segment' }]);
+  });
+
+  it('reports a start refused for no restorable backup and stays on the list', async () => {
+    serveListedRows([walRange]);
+    server.use(mockApi.post('/verifications', 409, buildProblem('no_restorable_backup', 409)));
+    const onNavigateToVerifications = renderList();
+    await screen.findAllByRole('button', { name: VERIFY_ACTION });
+
+    fireEvent.click(getRowAction(VERIFY_ACTION));
+    fireEvent.click(await screen.findByRole('button', { name: verifyCopy.queue }));
+
+    expect(await screen.findByText(DICTIONARIES.en.errors.noRestorableBackup)).toBeTruthy();
+    expect(onNavigateToVerifications).not.toHaveBeenCalled();
+  });
+
+  it('offers no restore verification on a running full or a failed incremental', async () => {
+    serveListedRows([
+      buildBackup({ id: 'running-full', status: 'IN_PROGRESS', sizeMb: 222 }),
+      buildBackup({ id: 'failed-incremental', type: 'INCREMENTAL', status: 'ERROR' }),
+    ]);
+    renderList();
+    await screen.findAllByText('111 MB');
+
+    expect(screen.queryAllByRole('button', { name: VERIFY_ACTION })).toHaveLength(0);
+  });
+
+  it('offers no restore verification to a member who cannot manage the database', async () => {
+    serveListedRows([buildBackup({ type: 'INCREMENTAL' }), walRange]);
+    renderList(false);
+    await screen.findAllByText('111 MB');
+
+    expect(screen.queryAllByRole('button', { name: VERIFY_ACTION })).toHaveLength(0);
   });
 });

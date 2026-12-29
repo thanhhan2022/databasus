@@ -1,4 +1,4 @@
-FROM docker.io/library/postgres:18@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+FROM docker.io/library/postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
 COPY server.key /etc/ssl-test/server.key
 COPY server.crt /etc/ssl-test/server.crt
 COPY ca.crt /etc/ssl-test/ca.crt

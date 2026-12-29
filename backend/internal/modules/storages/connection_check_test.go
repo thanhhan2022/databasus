@@ -3,6 +3,8 @@ package storages_test
 import (
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/google/uuid"
@@ -12,10 +14,49 @@ import (
 	"databasus-backend/internal/app/apptest"
 	apiclient "databasus-backend/internal/lib/apiclient"
 	containers "databasus-backend/internal/lib/testcontainers"
+	"databasus-backend/internal/lib/testfiles"
 )
 
 func TestTestStorage(t *testing.T) {
 	t.Parallel()
+
+	t.Run("reports a local storage as connected and creates its sub-path folder when it is missing",
+		func(t *testing.T) {
+			t.Parallel()
+
+			tm := newTeam(t)
+			testfiles.RefuseNewFiles(t, tm.app.GetTempFolder())
+			localStorage := createStorage(t, tm.owner, apiclient.StorageCreate{
+				WorkspaceId: tm.workspace.Id, Name: "Team A",
+				Settings: newLocalSettingsWithSubPath(t, "nfs/team-a"),
+			})
+
+			testResult := testSavedStorage(t, tm.owner, localStorage.Id)
+
+			assert.True(t, testResult.IsConnected, "%v", testResult.Error)
+			assert.Empty(t, listFolderEntries(t, filepath.Join(tm.app.GetDataFolder(), "nfs", "team-a")))
+		})
+
+	t.Run("reports a local storage as not connected when its sub-path folder links outside the data folder",
+		func(t *testing.T) {
+			t.Parallel()
+
+			tm := newTeam(t)
+			localStorage := createStorage(t, tm.owner, apiclient.StorageCreate{
+				WorkspaceId: tm.workspace.Id,
+				Name:        "Escape",
+				Settings:    newLocalSettingsWithSubPath(t, "escape"),
+			})
+			targetFolder := t.TempDir()
+			require.NoError(t, os.Symlink(targetFolder, filepath.Join(tm.app.GetDataFolder(), "escape")))
+
+			testResult := testSavedStorage(t, tm.owner, localStorage.Id)
+
+			assert.False(t, testResult.IsConnected)
+			require.NotNil(t, testResult.Error)
+			assert.Contains(t, *testResult.Error, "escapes the data folder")
+			assert.Empty(t, listFolderEntries(t, targetFolder))
+		})
 
 	t.Run("reports a local storage as connected when a viewer tests it", func(t *testing.T) {
 		t.Parallel()
@@ -65,7 +106,7 @@ func TestTestStorage(t *testing.T) {
 		stranger := tm.stranger(t)
 		localStorage := tm.createLocalStorage(t, "Local")
 
-		response, err := stranger.Client.TestStorageWithResponse(t.Context(), localStorage.Id)
+		response, err := stranger.Client.TestStorageWithResponse(t.Context(), localStorage.Id, nil)
 
 		require.NoError(t, err)
 		requireProblem(t, response.StatusCode(), response.Body, http.StatusNotFound, apiclient.ProblemCodeNotFound)
@@ -77,7 +118,7 @@ func TestTestStorage(t *testing.T) {
 		tm := newTeam(t)
 		localStorage := tm.createLocalStorage(t, "Local")
 
-		response, err := tm.app.NewClient(t).TestStorageWithResponse(t.Context(), localStorage.Id)
+		response, err := tm.app.NewClient(t).TestStorageWithResponse(t.Context(), localStorage.Id, nil)
 
 		require.NoError(t, err)
 		requireProblem(t, response.StatusCode(), response.Body, http.StatusUnauthorized,
@@ -109,7 +150,14 @@ func TestTestStorage(t *testing.T) {
 func testSavedStorage(t *testing.T, session apptest.Session, storageID uuid.UUID) apiclient.StorageTestResult {
 	t.Helper()
 
-	response, err := session.Client.TestStorageWithResponse(t.Context(), storageID)
+	saved, err := session.Client.GetStorageWithResponse(t.Context(), storageID)
+	require.NoError(t, err)
+	require.NotNil(t, saved.JSON200)
+	response, err := session.Client.TestStorageWithResponse(
+		t.Context(),
+		storageID,
+		&apiclient.TestStorageParams{ProbeRevision: saved.JSON200.ProbeRevision},
+	)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, response.StatusCode(), string(response.Body))
 

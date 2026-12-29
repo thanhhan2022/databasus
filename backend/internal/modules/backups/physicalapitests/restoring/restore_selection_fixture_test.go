@@ -1,3 +1,5 @@
+//go:build linux
+
 package restoring_test
 
 import (
@@ -20,8 +22,10 @@ import (
 
 type restoreTimeline struct{ base time.Time }
 
+// newRestoreTimeline starts at a whole microsecond, the precision PostgreSQL keeps, so a time read
+// back from the catalog equals the one the test seeded.
 func newRestoreTimeline() *restoreTimeline {
-	return &restoreTimeline{base: time.Now().UTC().Add(-2 * time.Hour)}
+	return &restoreTimeline{base: time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Microsecond)}
 }
 
 func (timeline *restoreTimeline) at(minutes int) time.Time {
@@ -38,9 +42,11 @@ func (catalog *catalogFixture) publish(t *testing.T, name string, body []byte) {
 }
 
 type restoreFullSpec struct {
-	StartLSN    fixtureLSN
-	StopLSN     fixtureLSN
-	CompletedAt time.Time
+	Archive, Manifest []byte
+	TimelineID        int
+	StartLSN          fixtureLSN
+	StopLSN           fixtureLSN
+	CompletedAt       time.Time
 }
 
 func (catalog *catalogFixture) seedRestoreFull(t *testing.T, spec restoreFullSpec) *apptest.PhysicalFullBackupSeed {
@@ -49,7 +55,7 @@ func (catalog *catalogFixture) seedRestoreFull(t *testing.T, spec restoreFullSpe
 		fullSeedSpec{
 			DatabaseID: catalog.DatabaseID,
 			StorageID:  catalog.StorageID,
-			TimelineID: 1,
+			TimelineID: max(1, spec.TimelineID),
 			StartLSN:   spec.StartLSN,
 			StopLSN:    spec.StopLSN,
 		},
@@ -60,14 +66,21 @@ func (catalog *catalogFixture) seedRestoreFull(t *testing.T, spec restoreFullSpe
 	full.CompletedAt = &spec.CompletedAt
 	full.ManifestFileName = new(*full.FileName + ".manifest")
 
-	blob := zstdTar(t, map[string]string{"PG_VERSION": "17\n", "base/1/1259": "heap-bytes"})
+	blob := spec.Archive
+	if blob == nil {
+		blob = zstdTar(t, map[string]string{"PG_VERSION": "17\n", "base/1/1259": "heap-bytes"})
+	}
+	if spec.Manifest == nil {
+		spec.Manifest = []byte(full.ID.String())
+	}
 	full.BackupSizeMb = new(float64(len(blob)) / (1024 * 1024))
 	catalog.publish(t, *full.FileName, blob)
-	catalog.publish(t, *full.ManifestFileName, []byte(full.ID.String()))
+	catalog.publish(t, *full.ManifestFileName, spec.Manifest)
 	return catalog.insertFull(t, full)
 }
 
 type restoreIncrementalSpec struct {
+	TimelineID  int
 	FullID      uuid.UUID
 	ParentID    *uuid.UUID
 	Segment     int
@@ -83,7 +96,7 @@ func (catalog *catalogFixture) seedRestoreIncremental(
 		incrementalSeedSpec{
 			DatabaseID:                catalog.DatabaseID,
 			StorageID:                 catalog.StorageID,
-			TimelineID:                1,
+			TimelineID:                max(1, spec.TimelineID),
 			RootFullBackupID:          spec.FullID,
 			ParentIncrementalBackupID: spec.ParentID,
 			StartLSN:                  lsnAt(spec.Segment),
@@ -104,25 +117,52 @@ func (catalog *catalogFixture) seedRestoreIncremental(
 }
 
 type restoreWalSpec struct {
+	Compressed []byte
+	TimelineID int
 	Segment    int
 	ReceivedAt time.Time
+	// StorageID defaults to the catalog's storage.
+	StorageID uuid.UUID
+	// SourceClusterID defaults to the database's current source cluster. When set, the stored WAL names
+	// it, so a test can tell the WAL of two clusters at one position apart.
+	SourceClusterID uuid.UUID
 }
 
 func (catalog *catalogFixture) seedRestoreWal(t *testing.T, spec restoreWalSpec) *apptest.PhysicalWalSegmentSeed {
 	t.Helper()
+	storageID := spec.StorageID
+	if storageID == uuid.Nil {
+		storageID = catalog.StorageID
+	}
 	segment := newWalSeed(
 		walSeedSpec{
 			DatabaseID:  catalog.DatabaseID,
-			StorageID:   catalog.StorageID,
-			TimelineID:  1,
-			WalFilename: fmt.Sprintf("0000000100000000%08X", spec.Segment),
+			StorageID:   storageID,
+			TimelineID:  max(1, spec.TimelineID),
+			WalFilename: walFilename(max(1, spec.TimelineID), spec.Segment),
 			StartLSN:    lsnAt(spec.Segment),
 			EndLSN:      lsnAt(spec.Segment + 1),
 		},
 	)
 	segment.ReceivedAt = spec.ReceivedAt
-	catalog.publish(t, *segment.FileName, []byte("stored WAL "+segment.WalFilename))
+	segment.SourceClusterID = spec.SourceClusterID
+	if spec.Compressed == nil {
+		content := "stored WAL " + segment.WalFilename
+		if spec.SourceClusterID != uuid.Nil {
+			content += " of " + spec.SourceClusterID.String()
+		}
+		spec.Compressed = []byte(content)
+	}
+	catalog.App.PublishStorageFile(
+		t,
+		storages.StoredFileReference{StorageID: storageID, FileName: *segment.FileName},
+		bytes.NewReader(spec.Compressed),
+	)
 	return catalog.insertWal(t, segment)
+}
+
+func walFilename(timelineID, segment int) string {
+	return fmt.Sprintf("%08X00000000%08X", timelineID, segment)
 }
 
 func seedFullTwoIncrementals(
@@ -168,10 +208,10 @@ func (catalog *catalogFixture) downloadRestore(t *testing.T, spec restoreRequest
 	catalog.call(
 		t,
 		catalogCall{
-			Request:       request,
-			Authorization: "Bearer " + catalog.Owner.Token,
-			StatusCode:    status,
-			Destination:   &token,
+			Request:      request,
+			SessionToken: catalog.Owner.Token,
+			StatusCode:   status,
+			Destination:  &token,
 		},
 	)
 
@@ -183,6 +223,55 @@ func (catalog *catalogFixture) downloadRestore(t *testing.T, spec restoreRequest
 		catalogCall{Request: apptest.PhysicalDownloadRequest(token.Token), StatusCode: http.StatusOK},
 	)
 	return readTarEntries(t, response.Body)
+}
+
+// openRestoreStream downloads a restore that may fail after its stream has started. It returns the
+// bytes received and the error that ended the stream: a status other than 200, a cut connection or
+// an archive that does not end properly.
+func (catalog *catalogFixture) openRestoreStream(t *testing.T, spec restoreRequest) ([]byte, error) {
+	t.Helper()
+
+	var token restoreTokenResponse
+	catalog.call(
+		t,
+		catalogCall{
+			Request:      apptest.PhysicalPitrTokenRequest(catalog.DatabaseID, spec.TargetTime),
+			SessionToken: catalog.Owner.Token,
+			StatusCode:   http.StatusCreated,
+			Destination:  &token,
+		},
+	)
+
+	response, err := apptest.PhysicalDownloadRequest(token.Token)(t.Context(), catalog.App.NewSessionClient(t, ""))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = response.Body.Close() }()
+
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		return body, err
+	}
+
+	if response.StatusCode != http.StatusOK {
+		return body, fmt.Errorf("restore download returned status %d", response.StatusCode)
+	}
+
+	reader := tar.NewReader(bytes.NewReader(body))
+	for {
+		_, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			return body, nil
+		}
+
+		if err != nil {
+			return body, err
+		}
+
+		if _, err := io.Copy(io.Discard, reader); err != nil {
+			return body, err
+		}
+	}
 }
 
 func readTarEntries(t *testing.T, body []byte) map[string]string {

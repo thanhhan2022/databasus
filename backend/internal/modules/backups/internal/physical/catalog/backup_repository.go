@@ -10,7 +10,6 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"databasus-backend/internal/engines/postgresql/physical/walmath"
 	"databasus-backend/internal/lib/database"
 )
 
@@ -38,6 +37,21 @@ func (r *BackupRepository) FindCompletedFullNewestFirstByDatabase(ctx context.Co
 
 	if err := database.Conn(ctx, r.db).
 		Where("kind = 'FULL' AND database_id = ? AND status = ?", databaseID, BackupStatusCompleted).
+		Order("created_at DESC").
+		Find(&backups).Error; err != nil {
+		return nil, err
+	}
+
+	return backups, nil
+}
+
+func (r *BackupRepository) FindCompletedFullNewestFirstBySourceCluster(ctx context.Context,
+	sourceClusterID uuid.UUID,
+) ([]*Backup, error) {
+	var backups []*Backup
+
+	if err := database.Conn(ctx, r.db).
+		Where("kind = 'FULL' AND source_cluster_id = ? AND status = ?", sourceClusterID, BackupStatusCompleted).
 		Order("created_at DESC").
 		Find(&backups).Error; err != nil {
 		return nil, err
@@ -78,16 +92,14 @@ func (r *BackupRepository) FindNewestFullAnyStatusByDatabase(ctx context.Context
 	return backups, nil
 }
 
-func (r *BackupRepository) FindAllFullByDatabaseOutsideStorage(ctx context.Context, databaseID uuid.UUID,
-	storageID uuid.UUID,
-) ([]*Backup, error) {
+func (r *BackupRepository) FindAllByDatabase(ctx context.Context, databaseID uuid.UUID) ([]*Backup, error) {
 	var backups []*Backup
 
 	if err := database.Conn(ctx, r.db).
-		Where("kind = 'FULL' AND database_id = ? AND storage_id <> ?", databaseID, storageID).
+		Where("database_id = ?", databaseID).
 		Order("created_at ASC").
 		Find(&backups).Error; err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list the physical backups of the database: %w", err)
 	}
 
 	return backups, nil
@@ -103,67 +115,6 @@ func (r *BackupRepository) FindByIDForUpdate(ctx context.Context, id uuid.UUID) 
 		return nil, false, err
 	}
 	return &backup, true, nil
-}
-
-func (r *BackupRepository) FindNextCompletedFull(ctx context.Context, full *Backup) (*Backup, bool, error) {
-	var successor Backup
-	err := database.Conn(ctx, r.db).
-		Where("kind = 'FULL' AND database_id = ? AND timeline_id = ? AND status = ? AND start_lsn > ?::pg_lsn", full.DatabaseID, full.TimelineID, BackupStatusCompleted, full.StartLSN.String()).
-		Order("start_lsn ASC").
-		First(&successor).
-		Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	return &successor, true, nil
-}
-
-func (r *BackupRepository) HasCompletedFullBefore(ctx context.Context, full *Backup) (bool, error) {
-	var count int64
-	err := database.Conn(ctx, r.db).
-		Model(&Backup{}).
-		Where("kind = 'FULL' AND database_id = ? AND timeline_id = ? AND status = ? AND start_lsn IS NOT NULL AND start_lsn < ?::pg_lsn", full.DatabaseID, full.TimelineID, BackupStatusCompleted, full.StartLSN.String()).
-		Count(&count).
-		Error
-	return count > 0, err
-}
-
-func (r *BackupRepository) HasSurvivingCompletedFullOnTimeline(ctx context.Context, full *Backup) (bool, error) {
-	var count int64
-	err := database.Conn(ctx, r.db).
-		Model(&Backup{}).
-		Where("kind = 'FULL' AND database_id = ? AND timeline_id = ? AND status = ? AND id != ?", full.DatabaseID, full.TimelineID, BackupStatusCompleted, full.ID).
-		Count(&count).
-		Error
-	return count > 0, err
-}
-
-func (r *BackupRepository) GetOwnershipSpan(ctx context.Context, full *Backup) (LSNRange, error) {
-	if full.StartLSN == nil {
-		return LSNRange{}, errors.New("cannot determine WAL ownership without FULL start_lsn")
-	}
-
-	successor, isFound, err := r.FindNextCompletedFull(ctx, full)
-	if err != nil {
-		return LSNRange{}, err
-	}
-
-	end := LSNMax
-	if isFound && successor.StartLSN != nil {
-		end = *successor.StartLSN
-	}
-	return LSNRange{Start: *full.StartLSN, End: end}, nil
-}
-
-func (r *BackupRepository) UpdateAttemptFileName(ctx context.Context, backup *Backup) error {
-	return database.Conn(ctx, r.db).
-		Model(&Backup{}).
-		Where("id = ?", backup.ID).
-		Update("file_name", backup.FileName).
-		Error
 }
 
 func (r *BackupRepository) FindLatestCompletedByRootFull(ctx context.Context, rootFullBackupID uuid.UUID,
@@ -225,30 +176,6 @@ func (r *BackupRepository) AcquireBackupAndOrphanCleanupLock(ctx context.Context
 	).Error
 }
 
-func (r *BackupRepository) HasCompletedFullBackupCoveringWal(
-	ctx context.Context,
-	databaseID uuid.UUID,
-	timelineID int,
-	walEndLSN walmath.LSN,
-) (bool, error) {
-	var fullCount int64
-
-	err := database.Conn(ctx, r.db).Model(&Backup{}).
-		Where(
-			"kind = 'FULL' AND database_id = ? AND timeline_id = ? AND status = ? AND start_lsn IS NOT NULL AND start_lsn < ?::pg_lsn",
-			databaseID,
-			timelineID,
-			BackupStatusCompleted,
-			walEndLSN.String(),
-		).
-		Count(&fullCount).Error
-	if err != nil {
-		return false, err
-	}
-
-	return fullCount > 0, nil
-}
-
 func (r *BackupRepository) InsertRunning(ctx context.Context, backup *Backup) (bool, error) {
 	insertion := database.Conn(ctx, r.db).Clauses(clause.OnConflict{
 		Columns:     []clause.Column{{Name: "database_id"}},
@@ -263,7 +190,6 @@ func (r *BackupRepository) InsertRunning(ctx context.Context, backup *Backup) (b
 
 func (r *BackupRepository) MarkCompleted(ctx context.Context, backup *Backup) (bool, error) {
 	return r.markTerminal(ctx, backup, BackupStatusCompleted, map[string]any{
-		"file_name":                backup.FileName,
 		"timeline_id":              backup.TimelineID,
 		"start_lsn":                backup.StartLSN,
 		"stop_lsn":                 backup.StopLSN,
@@ -274,7 +200,6 @@ func (r *BackupRepository) MarkCompleted(ctx context.Context, backup *Backup) (b
 		"encryption_salt":          backup.EncryptionSalt,
 		"encryption_iv":            backup.EncryptionIV,
 		"compression":              backup.Compression,
-		"manifest_file_name":       backup.ManifestFileName,
 		"manifest_encryption_salt": backup.ManifestEncryptionSalt,
 		"manifest_encryption_iv":   backup.ManifestEncryptionIV,
 	})
@@ -391,6 +316,20 @@ func (r *BackupRepository) GetLatestCompletedFullBackups(
 	}
 
 	return indexed, nil
+}
+
+// FindByIDs leaves out the IDs that match no backup.
+func (r *BackupRepository) FindByIDs(ctx context.Context, ids []uuid.UUID) ([]Backup, error) {
+	backups := make([]Backup, 0, len(ids))
+	if len(ids) == 0 {
+		return backups, nil
+	}
+
+	if err := database.Conn(ctx, r.db).Where("id IN ?", ids).Find(&backups).Error; err != nil {
+		return nil, err
+	}
+
+	return backups, nil
 }
 
 func (r *BackupRepository) markTerminal(

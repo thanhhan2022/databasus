@@ -7,6 +7,7 @@ import { ApplicationScreen } from '@/app/ui/ApplicationScreen';
 import { renderApp } from '@/app/ui/renderApp';
 import { userApi } from '@/entities/users';
 import { activateSession, invalidateSession } from '@/shared/auth';
+import { advanceFakeClock } from '@/shared/lib/test/advanceFakeClock';
 import { finishCancelledApiResponse } from '@/shared/lib/test/finishCancelledApiResponse';
 import { buildProblem, mockApi, setUpMockApi } from '@/shared/lib/test/mockApi';
 import { renderScreen } from '@/shared/lib/test/renderScreen';
@@ -20,28 +21,39 @@ const user = {
   email: 'owner@example.com',
   role: 'MEMBER' as const,
   status: 'ACTIVE' as const,
+  isRootAdmin: false,
+  authenticatorAppConnectedAt: null,
+  unusedRecoveryCodeCount: null,
   createdAt: '2026-10-01T00:00:00Z',
 };
 const settings = {
   isAllowExternalRegistrations: false,
   isAllowMemberInvitations: false,
   isMemberAllowedToCreateWorkspaces: false,
-  isTwoFactorAuthRequired: false,
+  twoFactorRequirement: 'OFF' as const,
   isEmailConfigured: true,
+  installationType: 'server-x64-docker',
+  isPublicUrlConfigured: false,
 };
 const seed = () => {
-  activateSession({ token: 'current-session', userId: user.id });
+  activateSession({ userId: user.id });
   server.use(
     mockApi.get('/system/version', 200, { version: '1.0.0' }),
     mockApi.get('/users/{userId}', 200, user),
     mockApi.get('/instance-settings', 200, settings),
     mockApi.get('/workspaces', 200, { items: [] }),
+    mockApi.get('/api-tokens', 200, { items: [] }),
+    mockApi.get('/sessions', 200, { items: [] }),
     mockApi.get('/system/disk-usages', 200, {
       usedSpaceBytes: 1,
       totalSpaceBytes: 10,
       freeSpaceBytes: 9,
     }),
-    mockApi.get('/sign-in-options', 200, { hasAnyUser: true }),
+    mockApi.get('/sign-in-options', 200, {
+      installationType: 'server-x64-docker',
+      hasAnyUser: true,
+      isRegistrationOpen: true,
+    }),
     http.get('https://api.github.com/repos/databasus/databasus', () =>
       HttpResponse.json({ stargazers_count: 1 }),
     ),
@@ -52,6 +64,61 @@ const seed = () => {
 };
 
 describe('Application startup', () => {
+  it('starts an authenticated Helm session without fetching sign-in options', async () => {
+    seed();
+    const installationType = 'server-arm64-helm';
+    server.use(mockApi.get('/instance-settings', 200, { ...settings, installationType }));
+
+    renderApp();
+
+    expect(await screen.findByLabelText(installationType)).toBeTruthy();
+    const reads = server
+      .getRequests()
+      .filter((request) => request.method === 'GET')
+      .map((request) => new URL(request.url).pathname);
+    expect(reads).toContain('/api/v1/instance-settings');
+    expect(reads).not.toContain('/api/v1/sign-in-options');
+  });
+
+  it('switches from arm64 Desktop to x64 Docker after reloading the same account', async () => {
+    seed();
+    server.use(
+      mockApi.get('/instance-settings', 200, {
+        ...settings,
+        installationType: 'desktop-arm64-deb',
+      }),
+    );
+    const desktop = renderScreen(<ApplicationScreen />);
+
+    expect(await screen.findByLabelText('desktop-arm64-deb')).toBeTruthy();
+
+    desktop.unmount();
+    invalidateSession();
+    seed();
+    const pending = mockApi.pending('get', '/instance-settings');
+    server.use(pending.handler);
+    renderScreen(<ApplicationScreen />);
+    await waitFor(() =>
+      expect(
+        server.getRequests().filter((request) => request.url.endsWith('/instance-settings')),
+      ).toHaveLength(2),
+    );
+    const expectEmptyRow = () => {
+      const footer = screen.getByText('v1.0.0').parentElement!;
+      expect(footer.textContent).toBe('v1.0.0');
+    };
+    expectEmptyRow();
+    pending.respond(HttpResponse.json(buildProblem('internal', 500), { status: 500 }));
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    expectEmptyRow();
+    const installationType = 'server-x64-docker';
+    server.use(mockApi.get('/instance-settings', 200, { ...settings, installationType }));
+    fireEvent.click(retry);
+
+    expect(await screen.findByLabelText(installationType)).toBeTruthy();
+    expect(screen.queryByLabelText('desktop-arm64-deb')).toBeNull();
+  });
+
   it.each(['/users/{userId}', '/instance-settings', '/workspaces'] as const)(
     'offers recovery without protected actions when essential %s cannot load',
     async (path) => {
@@ -60,6 +127,8 @@ describe('Application startup', () => {
 
       renderScreen(<ApplicationScreen />);
       const retry = await screen.findByRole('button', { name: 'Retry' });
+
+      expect(screen.queryByLabelText(settings.installationType)).toBeNull();
       expect(screen.queryByRole('link', { name: 'Users' })).toBeNull();
       expect(screen.queryByRole('button', { name: 'Create workspace' })).toBeNull();
 
@@ -69,6 +138,8 @@ describe('Application startup', () => {
         mockApi.get('/workspaces', 200, { items: [] }),
       );
       fireEvent.click(retry);
+
+      expect(await screen.findByLabelText(settings.installationType)).toBeTruthy();
       expect(await screen.findByRole('link', { name: 'Profile' })).toBeTruthy();
     },
   );
@@ -124,6 +195,44 @@ describe('Application startup', () => {
     expect(screen.queryByRole('link', { name: 'Databasus settings' })).toBeNull();
   });
 
+  it('opens the account after a reload while the session cookie is still alive', async () => {
+    seed();
+    localStorage.setItem('databasus_user_id', user.id);
+
+    renderApp();
+    fireEvent.click(await screen.findByRole('link', { name: 'Profile' }));
+
+    expect(await screen.findByDisplayValue('owner@example.com')).toBeTruthy();
+    expect(server.getRequests().map((request) => request.headers.get('Authorization'))).toEqual(
+      server.getRequests().map(() => null),
+    );
+  });
+
+  it('shows the sign-in screen without loading account data when no user ID is stored', async () => {
+    seed();
+    invalidateSession();
+
+    renderApp();
+
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeTruthy();
+    const requestedPaths = server.getRequests().map((request) => new URL(request.url).pathname);
+    expect(requestedPaths).not.toContain('/api/v1/users/owner-id');
+    expect(requestedPaths.filter((path) => /\/(workspaces|sessions)\b/.test(path))).toEqual([]);
+  });
+
+  it('shows the sign-in screen and forgets the stored user when startup is refused with 401', async () => {
+    seed();
+    localStorage.setItem('databasus_user_token', 'old-bearer');
+    server.use(mockApi.get('/users/{userId}', 401, buildProblem('unauthenticated', 401)));
+
+    renderApp();
+
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeTruthy();
+    expect(localStorage.getItem('databasus_user_id')).toBeNull();
+    expect(localStorage.getItem('databasus_user_token')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('rejects previous account startup after logout and activation of another account', async () => {
     seed();
     const oldUser = mockApi.delayed({
@@ -158,7 +267,7 @@ describe('Application startup', () => {
       }),
     );
     act(() => {
-      activateSession({ token: 'new-session', userId: 'new-owner' });
+      activateSession({ userId: 'new-owner' });
     });
     fireEvent.click(await screen.findByRole('link', { name: 'Profile' }));
     await screen.findByDisplayValue('another@example.com');
@@ -321,6 +430,8 @@ it('retains an acknowledged workspace-creation policy when profile acceptance ch
   await view.user.click(screen.getByRole('button', { name: 'Save Changes' }));
   await screen.findByText('Settings updated successfully');
 
+  expect(screen.getByLabelText(settings.installationType)).toBeTruthy();
+
   await view.user.click(screen.getByRole('link', { name: 'Profile' }));
   await screen.findByDisplayValue('owner@example.com');
   fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), {
@@ -350,6 +461,7 @@ it.each([false, true])(
       mockApi.get('/workspaces', 200, { items: [ownedWorkspace] }),
       mockApi.get('/workspaces/{workspaceId}', 200, ownedWorkspace),
       mockApi.get('/workspace-members', 200, { items: [] }),
+      mockApi.get('/workspace-invitations', 200, { items: [] }),
       mockApi.get('/audit-events', 200, { items: [] }),
       mockApi.delete('/workspaces/{workspaceId}', 204, undefined),
     );
@@ -421,8 +533,8 @@ it('keeps account navigation usable when production release information fails', 
   expect(document.querySelector('[role="status"]')).toBeNull();
 });
 
-describe('New-version link', () => {
-  const NEW_VERSION_EXPLANATION = 'New version available';
+describe('Update card', () => {
+  const NEW_VERSION_EXPLANATION = /^v1\.0\.0 .*New version available$/;
 
   const serveLatestRelease = (tagName: string) => {
     seed();
@@ -444,33 +556,7 @@ describe('New-version link', () => {
       server.events.on('response:mocked', onResponse);
     });
 
-  it('explains the new version link when a newer release exists', async () => {
-    serveLatestRelease('v2.0.0');
-
-    const { user } = renderScreen(<ApplicationScreen />);
-    const link = await screen.findByRole('link', { name: NEW_VERSION_EXPLANATION });
-
-    expect(link.getAttribute('href')).toBe(
-      'https://github.com/databasus/databasus/releases/latest',
-    );
-    expect(link.textContent).toBe('');
-
-    await user.hover(link);
-    expect((await screen.findByRole('tooltip')).textContent).toBe(NEW_VERSION_EXPLANATION);
-  });
-
-  it('explains the new version link on keyboard focus', async () => {
-    serveLatestRelease('v2.0.0');
-
-    renderScreen(<ApplicationScreen />);
-    const link = await screen.findByRole('link', { name: NEW_VERSION_EXPLANATION });
-
-    act(() => link.focus());
-
-    expect((await screen.findByRole('tooltip')).textContent).toBe(NEW_VERSION_EXPLANATION);
-  });
-
-  it('hides the new version link when the running version is the latest', async () => {
+  it('hides the update button when the running version is the latest', async () => {
     serveLatestRelease('v1.0.0');
     const releaseAnswered = waitForReleaseAnswer();
 
@@ -478,10 +564,10 @@ describe('New-version link', () => {
     await releaseAnswered;
     await screen.findByRole('link', { name: 'Profile' });
 
-    expect(screen.queryByRole('link', { name: NEW_VERSION_EXPLANATION })).toBeNull();
+    expect(screen.queryByRole('button', { name: NEW_VERSION_EXPLANATION })).toBeNull();
   });
 
-  it('hides the new version link when the release lookup fails', async () => {
+  it('hides the update button when the release lookup fails', async () => {
     seed();
     localStorage.removeItem('githubLatestVersion');
     server.use(
@@ -496,7 +582,56 @@ describe('New-version link', () => {
     await releaseAnswered;
     await screen.findByRole('link', { name: 'Profile' });
 
-    expect(screen.queryByRole('link', { name: NEW_VERSION_EXPLANATION })).toBeNull();
+    expect(screen.queryByRole('button', { name: NEW_VERSION_EXPLANATION })).toBeNull();
+  });
+
+  it('shows the update button after an hourly refresh while the document is hidden', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const visibilityState = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+
+    try {
+      serveLatestRelease('v1.0.0');
+      server.use(
+        mockApi.get('/instance-settings', 200, {
+          ...settings,
+          installationType: 'server-arm64-helm',
+        }),
+      );
+      const initialRelease = waitForReleaseAnswer();
+
+      const view = renderScreen(<ApplicationScreen />);
+      await initialRelease;
+      await screen.findByRole('link', { name: 'Profile' });
+
+      expect(screen.queryByRole('button', { name: NEW_VERSION_EXPLANATION })).toBeNull();
+
+      server.use(
+        http.get('https://api.github.com/repos/databasus/databasus/releases/latest', () =>
+          HttpResponse.json({ tag_name: 'v2.10.3' }),
+        ),
+      );
+
+      await advanceFakeClock(59 * 60 * 1000);
+
+      expect(
+        server.getRequests().filter((request) => request.url.endsWith('/releases/latest')),
+      ).toHaveLength(1);
+      expect(screen.queryByRole('button', { name: NEW_VERSION_EXPLANATION })).toBeNull();
+
+      const refreshedRelease = waitForReleaseAnswer();
+      await advanceFakeClock(60 * 1000);
+      await refreshedRelease;
+
+      await view.user.click(await screen.findByRole('button', { name: NEW_VERSION_EXPLANATION }));
+
+      const command = await screen.findByText(/helm upgrade databasus/);
+
+      expect(command.textContent).toContain('--version 2.10.3 --reuse-values');
+      expect(command.textContent).toContain('--set-string image.tag=v2.10.3');
+    } finally {
+      visibilityState.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
 

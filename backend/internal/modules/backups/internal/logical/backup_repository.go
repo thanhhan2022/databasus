@@ -16,22 +16,26 @@ import (
 // inProgressIndexName is the partial unique index that allows one running backup per database.
 const inProgressIndexName = "uq_backups_logical_in_progress_database"
 
-const backupColumns = "id, database_id, storage_id, file_name, status, fail_message, backup_size_mb, " +
-	"backup_raw_db_size_mb, backup_duration_ms, encryption, encryption_salt, encryption_iv, " +
-	"timescaledb_version, restore_verification_status, created_at"
+const backupColumns = "id, database_id, status, fail_message, backup_size_mb, " +
+	"backup_raw_db_size_mb, backup_largest_index_sizes_mb, backup_duration_ms, encryption, encryption_salt, encryption_iv, " +
+	"timescaledb_version, database_version, restore_verification_status, created_at"
 
 // Repositories are the repositories of the package. module.go builds them from the pool, so the
 // services never hold it.
 type Repositories struct {
 	backups *backupRepository
+	copies  *copyRepository
 }
 
 func NewRepositories(db *gorm.DB) Repositories {
-	return Repositories{backups: &backupRepository{db: db}}
+	copies := &copyRepository{db: db}
+
+	return Repositories{backups: &backupRepository{db: db, copies: copies}, copies: copies}
 }
 
 type backupRepository struct {
-	db *gorm.DB
+	db     *gorm.DB
+	copies *copyRepository
 }
 
 type backupListFilter struct {
@@ -44,29 +48,32 @@ type backupListFilter struct {
 
 // completion is what a published backup records besides its status.
 type completion struct {
-	backupID           uuid.UUID
-	sizeMb             float64
-	rawDatabaseSizeMb  float64
-	durationMs         int64
-	encryption         config.Encryption
-	encryptionSalt     *string
-	encryptionIV       *string
-	timescaledbVersion string
+	backupID          uuid.UUID
+	sizeMb            float64
+	rawDatabaseSizeMb float64
+	// largestIndexSizesMb is nil when the sizes were not recorded.
+	largestIndexSizesMb pq.Float64Array
+	durationMs          int64
+	encryption          config.Encryption
+	encryptionSalt      *string
+	encryptionIV        *string
+	timescaledbVersion  string
+	databaseVersion     string
 }
 
 // insert returns the unique violation of inProgressIndexName when a backup of the database runs.
 func (r *backupRepository) insert(ctx context.Context, backup LogicalBackup) error {
 	err := database.Conn(ctx, r.db).Exec(`INSERT INTO backups_logical
-		(id, database_id, storage_id, file_name, status, encryption, restore_verification_status, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		backup.ID, backup.DatabaseID, backup.StorageID, backup.FileName, backup.Status, backup.Encryption,
+		(id, database_id, status, encryption, restore_verification_status, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		backup.ID, backup.DatabaseID, backup.Status, backup.Encryption,
 		backup.RestoreVerificationStatus, backup.CreatedAt,
 	).Error
 	if err != nil {
 		return fmt.Errorf("insert the logical backup: %w", err)
 	}
 
-	return nil
+	return r.copies.insert(ctx, backup.Copies)
 }
 
 func (r *backupRepository) get(ctx context.Context, backupID uuid.UUID) (LogicalBackup, bool, error) {
@@ -95,7 +102,7 @@ func (r *backupRepository) listByIDs(ctx context.Context, backupIDs []uuid.UUID)
 		return nil, fmt.Errorf("list the logical backups by id: %w", err)
 	}
 
-	return listedBackups, nil
+	return r.attachCopies(ctx, listedBackups)
 }
 
 // list pages through the backups of a database newest first by (created_at, id).
@@ -128,7 +135,7 @@ func (r *backupRepository) list(ctx context.Context, filter backupListFilter) ([
 		return nil, fmt.Errorf("list the logical backups: %w", err)
 	}
 
-	return listedBackups, nil
+	return r.attachCopies(ctx, listedBackups)
 }
 
 // listNewestPerDatabase reads up to count newest backups of each database, newest first.
@@ -155,7 +162,7 @@ func (r *backupRepository) listNewestPerDatabase(
 		return nil, fmt.Errorf("list the newest logical backups per database: %w", err)
 	}
 
-	return listedBackups, nil
+	return r.attachCopies(ctx, listedBackups)
 }
 
 func (r *backupRepository) listByDatabase(ctx context.Context, databaseID uuid.UUID) ([]LogicalBackup, error) {
@@ -169,7 +176,7 @@ func (r *backupRepository) listByDatabase(ctx context.Context, databaseID uuid.U
 		return nil, fmt.Errorf("list the logical backups of the database: %w", err)
 	}
 
-	return listedBackups, nil
+	return r.attachCopies(ctx, listedBackups)
 }
 
 func (r *backupRepository) isInProgressForDatabase(ctx context.Context, databaseID uuid.UUID) (bool, error) {
@@ -200,12 +207,15 @@ func (r *backupRepository) updateProgress(
 
 func (r *backupRepository) complete(ctx context.Context, backupCompletion completion) (bool, error) {
 	return r.updateInProgress(ctx, "complete the logical backup",
-		`status = 'COMPLETED', backup_size_mb = ?, backup_raw_db_size_mb = ?, backup_duration_ms = ?,
-		encryption = ?, encryption_salt = ?, encryption_iv = ?, timescaledb_version = ?`,
+		`status = 'COMPLETED', backup_size_mb = ?, backup_raw_db_size_mb = ?, backup_largest_index_sizes_mb = ?,
+		backup_duration_ms = ?,
+		encryption = ?, encryption_salt = ?, encryption_iv = ?, timescaledb_version = ?,
+		database_version = ?`,
 		backupCompletion.backupID,
-		backupCompletion.sizeMb, backupCompletion.rawDatabaseSizeMb, backupCompletion.durationMs,
+		backupCompletion.sizeMb, backupCompletion.rawDatabaseSizeMb, backupCompletion.largestIndexSizesMb,
+		backupCompletion.durationMs,
 		backupCompletion.encryption, backupCompletion.encryptionSalt, backupCompletion.encryptionIV,
-		backupCompletion.timescaledbVersion)
+		backupCompletion.timescaledbVersion, backupCompletion.databaseVersion)
 }
 
 func (r *backupRepository) fail(
@@ -237,7 +247,7 @@ func (r *backupRepository) failAllInProgress(ctx context.Context, failMessage st
 		return nil, fmt.Errorf("fail the logical backups left in progress: %w", err)
 	}
 
-	return failedBackups, nil
+	return r.attachCopies(ctx, failedBackups)
 }
 
 func (r *backupRepository) updateVerificationStatus(
@@ -255,16 +265,29 @@ func (r *backupRepository) updateVerificationStatus(
 	return result.RowsAffected > 0, nil
 }
 
-// deleteByIDs removes the backups, and through the module's cascade their restores and download
-// tokens, and returns what the removed rows named.
+// The module's cascade also removes the restores and download tokens of the backups.
 func (r *backupRepository) deleteByIDs(ctx context.Context, backupIDs []uuid.UUID) ([]LogicalBackup, error) {
+	deletedCopies, err := r.copies.deleteByBackupIDs(ctx, backupIDs)
+	if err != nil {
+		return nil, err
+	}
+
 	var deletedBackups []LogicalBackup
 
-	err := database.Conn(ctx, r.db).
+	err = database.Conn(ctx, r.db).
 		Raw("DELETE FROM backups_logical WHERE id IN ? RETURNING "+backupColumns, backupIDs).
 		Scan(&deletedBackups).Error
 	if err != nil {
 		return nil, fmt.Errorf("delete the logical backups: %w", err)
+	}
+
+	copiesByBackup := make(map[uuid.UUID][]BackupCopy, len(deletedBackups))
+	for _, deletedCopy := range deletedCopies {
+		copiesByBackup[deletedCopy.BackupID] = append(copiesByBackup[deletedCopy.BackupID], deletedCopy)
+	}
+
+	for index := range deletedBackups {
+		deletedBackups[index].Copies = copiesByBackup[deletedBackups[index].ID]
 	}
 
 	return deletedBackups, nil
@@ -287,6 +310,26 @@ func (r *backupRepository) lockAndListBackupIDsOfDatabase(
 }
 
 func (r *backupRepository) getOne(ctx context.Context, query string, values ...any) (LogicalBackup, bool, error) {
+	backup, found, err := r.getRow(ctx, query, values...)
+	if err != nil || !found {
+		return backup, found, err
+	}
+
+	err = r.loadCopies(ctx, &backup)
+	return backup, err == nil, err
+}
+
+func (r *backupRepository) loadCopies(ctx context.Context, backup *LogicalBackup) error {
+	copies, err := r.copies.listByBackupIDs(ctx, []uuid.UUID{backup.ID})
+	backup.Copies = copies[backup.ID]
+	return err
+}
+
+func (r *backupRepository) getWithoutCopies(ctx context.Context, id uuid.UUID) (LogicalBackup, bool, error) {
+	return r.getRow(ctx, "SELECT "+backupColumns+" FROM backups_logical WHERE id = ?", id)
+}
+
+func (r *backupRepository) getRow(ctx context.Context, query string, values ...any) (LogicalBackup, bool, error) {
 	var foundBackups []LogicalBackup
 
 	err := database.Conn(ctx, r.db).Raw(query, values...).Scan(&foundBackups).Error
@@ -299,6 +342,24 @@ func (r *backupRepository) getOne(ctx context.Context, query string, values ...a
 	}
 
 	return foundBackups[0], true, nil
+}
+
+func (r *backupRepository) attachCopies(ctx context.Context, backups []LogicalBackup) ([]LogicalBackup, error) {
+	backupIDs := make([]uuid.UUID, 0, len(backups))
+	for _, backup := range backups {
+		backupIDs = append(backupIDs, backup.ID)
+	}
+
+	copiesByBackup, err := r.copies.listByBackupIDs(ctx, backupIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	for index := range backups {
+		backups[index].Copies = copiesByBackup[backups[index].ID]
+	}
+
+	return backups, nil
 }
 
 func (r *backupRepository) updateInProgress(
@@ -329,6 +390,11 @@ func (r *backupRepository) listLatestCompleted(
 		Error
 	if err != nil {
 		return nil, fmt.Errorf("list latest completed logical backups: %w", err)
+	}
+
+	backups, err = r.attachCopies(ctx, backups)
+	if err != nil {
+		return nil, err
 	}
 
 	byDatabaseID := make(map[uuid.UUID]LogicalBackup, len(backups))

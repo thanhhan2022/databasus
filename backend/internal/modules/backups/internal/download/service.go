@@ -2,6 +2,7 @@ package download
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"databasus-backend/internal/lib/database"
 	"databasus-backend/internal/modules/backups/internal/auditing"
 	"databasus-backend/internal/modules/backups/internal/logical"
+	"databasus-backend/internal/modules/storages"
 	"databasus-backend/internal/modules/users"
 	"databasus-backend/internal/modules/workspaces"
 )
@@ -185,7 +187,11 @@ func (s *Service) openWithStream(ctx context.Context, downloadToken DownloadToke
 		return Download{}, err
 	}
 
-	backupFile, err := s.logicalBackups.OpenBackupFile(ctx, backup)
+	downloadFile, err := s.logicalBackups.OpenDownloadFile(ctx, backup, backupDatabase)
+	if errors.Is(err, storages.ErrStoredFileNotFound) {
+		return Download{}, fmt.Errorf("%w: %w", ErrBackupFileMissing, err)
+	}
+
 	if err != nil {
 		return Download{}, err
 	}
@@ -193,15 +199,15 @@ func (s *Service) openWithStream(ctx context.Context, downloadToken DownloadToke
 	err = s.audit.RecordByUser(ctx, downloadToken.UserID, backupDatabase.WorkspaceID,
 		fmt.Sprintf("Backup file downloaded for database: %s", backupDatabase.Name))
 	if err != nil {
-		_ = backupFile.Close()
+		_ = downloadFile.File.Close()
 
 		return Download{}, err
 	}
 
 	return Download{
-		File:      backupFile,
+		File:      downloadFile.File,
 		FileName:  fileName,
-		SizeBytes: int64(backup.BackupSizeMb * 1024 * 1024),
+		SizeBytes: downloadFile.SizeBytes,
 	}, nil
 }
 

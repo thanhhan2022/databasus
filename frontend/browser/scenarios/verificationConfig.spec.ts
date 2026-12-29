@@ -40,6 +40,7 @@ const storedConfig: VerificationConfig = {
   isAutomaticVerificationEnabled: true,
   scheduleType: 'INTERVAL',
   schedule: { type: 'CRON', cronExpression: '0 2 * * *' },
+  afterBackupKinds: [],
   notificationTriggers: [],
 };
 
@@ -69,6 +70,7 @@ test.use({
           intervalMinutes: 1,
           failedAttemptsBeforeUnavailable: 3,
           attemptRetentionDays: 7,
+          shouldConfirmEnabling: false,
         },
       }),
       apiResponse({
@@ -92,7 +94,8 @@ const serveDatabaseConfigScreenRoutes = async (page: Page) => {
       json: {
         cleanup: { pendingFileCount: 0, failedFileCount: 0 },
         databaseId: database.id,
-        storageId: null,
+        storages: [],
+        completedBackupCount: 0,
         isBackupsEnabled: false,
         encryption: 'NONE',
         settings: {

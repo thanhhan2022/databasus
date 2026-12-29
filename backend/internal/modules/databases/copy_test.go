@@ -12,20 +12,19 @@ import (
 	"databasus-backend/internal/app/apptest"
 	apiclient "databasus-backend/internal/lib/apiclient"
 	containers "databasus-backend/internal/lib/testcontainers"
+	"databasus-backend/internal/lib/testplatform"
 	"databasus-backend/internal/modules/databases"
 )
 
-//nolint:tparallel // The subtests share one source server.
+//nolint:tparallel // Each child manages its own database fixture.
 func TestCopyDatabase(t *testing.T) {
 	t.Parallel()
-
-	server := containers.StartPostgres(t, "postgres:16")
 
 	t.Run("creates a logical copy with the settings, notifiers and backup config but no backup history",
 		func(t *testing.T) {
 			tm := newTeam(t)
 			attachedNotifier := apptest.CreateNotifier(t, tm.owner, tm.workspace.Id, newWebhookNotifierSettings(t))
-			logical := newLogicalSettings(server)
+			logical := newLogicalSettings(containers.StartPostgres(t, "postgres:16"))
 			logical.ExcludeTables = []string{"audit_tmp"}
 			originalDatabase := createDatabase(t, tm.owner, apiclient.DatabaseCreate{
 				WorkspaceId: tm.workspace.Id,
@@ -33,10 +32,24 @@ func TestCopyDatabase(t *testing.T) {
 				NotifierIds: []uuid.UUID{attachedNotifier.Id},
 				Settings:    fromLogicalSettings(t, logical),
 			})
-			storageID := tm.app.CreateLocalStorage(t, tm.owner, tm.workspace.Id)
-			apptest.SaveBackupConfigWithStorage(t, tm.owner, apptest.StorageUse{
+			firstStorageID := tm.app.CreateLocalStorage(t, tm.owner, tm.workspace.Id)
+			secondStorageID := tm.app.CreateLocalStorage(t, tm.owner, tm.workspace.Id)
+			originalConfig := apptest.GetBackupConfig(t, tm.owner, originalDatabase.Id)
+			saveResponse, err := tm.owner.Client.UpdateBackupConfigWithResponse(t.Context(), originalDatabase.Id,
+				apiclient.BackupConfigInput{
+					IsBackupsEnabled: true,
+					Storages:         apptest.ToStorageInputs(firstStorageID, secondStorageID),
+					Encryption:       originalConfig.Encryption,
+					Settings:         originalConfig.Settings,
+				})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, saveResponse.StatusCode(), string(saveResponse.Body))
+			tm.app.InsertLogicalBackupRow(t, apptest.LogicalBackupRow{
+				ID:         uuid.New(),
 				DatabaseID: originalDatabase.Id,
-				StorageID:  storageID,
+				StorageID:  firstStorageID,
+				Status:     "COMPLETED",
+				FileName:   "completed-" + uuid.NewString(),
 			})
 
 			require.NoError(t, tm.app.RecordBackupSuccess(
@@ -59,7 +72,12 @@ func TestCopyDatabase(t *testing.T) {
 			assert.Equal(t, new(apiclient.DatabaseHealthStatusUNAVAILABLE), copiedDatabase.HealthStatus)
 			assert.ElementsMatch(t, []string{"Orders", "Orders (Copy)"},
 				getListedDatabaseNames(t, tm.owner, tm.workspace.Id))
-			assert.Equal(t, &storageID, apptest.GetBackupConfig(t, tm.owner, copiedDatabase.Id).StorageId)
+			assert.Equal(
+				t,
+				[]uuid.UUID{firstStorageID, secondStorageID},
+				apptest.GetStorageIDs(apptest.GetBackupConfig(t, tm.owner, copiedDatabase.Id)),
+			)
+			assert.Empty(t, listLogicalBackupIDs(t, tm, copiedDatabase.Id))
 
 			testResponse, err := tm.owner.Client.TestDatabaseWithResponse(t.Context(), copiedDatabase.Id)
 			require.NoError(t, err)
@@ -68,6 +86,7 @@ func TestCopyDatabase(t *testing.T) {
 		})
 
 	t.Run("creates a physical copy with its own replication slot and no backup config", func(t *testing.T) {
+		testplatform.Require(t, "internal/modules/databases")
 		physicalServer := containers.StartPhysicalPostgres(t, "postgres:17")
 		tm := newTeam(t)
 		originalDatabase := tm.createDatabaseNamed(t, "Cluster",
@@ -100,7 +119,7 @@ func TestCopyDatabase(t *testing.T) {
 		tm.app.QuerySQL(t, &copiedConfigCount,
 			"SELECT COUNT(*) FROM backups_configs WHERE database_id = ?", copiedDatabase.Id)
 		assert.Zero(t, copiedConfigCount)
-		assert.Nil(t, apptest.GetBackupConfig(t, tm.owner, copiedDatabase.Id).StorageId)
+		assert.Nil(t, apptest.GetPrimaryStorageID(apptest.GetBackupConfig(t, tm.owner, copiedDatabase.Id)))
 	})
 }
 

@@ -4,8 +4,10 @@ import (
 	"databasus-backend/internal/modules/backups"
 	"databasus-backend/internal/modules/databases"
 	"databasus-backend/internal/modules/healthcheck"
+	"databasus-backend/internal/modules/instancebackups"
 	"databasus-backend/internal/modules/notifiers"
 	"databasus-backend/internal/modules/storages"
+	"databasus-backend/internal/modules/users"
 	"databasus-backend/internal/modules/verification"
 	"databasus-backend/internal/modules/workspaces"
 )
@@ -24,23 +26,38 @@ func subscribeToWorkspaceDeleting(
 	workspacesModule.SubscribeToWorkspaceDeleting(storagesModule.OnWorkspaceDeleting)
 }
 
+// subscribeToUserSigningUpByInvitation lets a sign-up with an invitation link make the new user a
+// member of the invited workspace in the same transaction.
+func subscribeToUserSigningUpByInvitation(usersModule users.Module, workspacesModule workspaces.Module) {
+	usersModule.SubscribeToUserSigningUpByInvitation(workspacesModule.OnUserSigningUpByInvitation)
+}
+
 // subscribeToNotifierTransferring lets the databases refuse to move a notifier that a database
 // outside the target workspace uses.
 func subscribeToNotifierTransferring(notifiersModule notifiers.Module, databasesModule databases.Module) {
 	notifiersModule.SubscribeToNotifierTransferring(databasesModule.OnNotifierTransferring)
 }
 
-// subscribeToStorageTransferring lets the backup configs refuse to move a storage that a database
+// subscribeToStorageDeleting lets the Databasus backup settings refuse to delete the last destination,
+// and drop a deleted storage from them, before the storages check their backup references and
+// cleanup.
+func subscribeToStorageDeleting(storagesModule storages.Module, instanceBackupsModule instancebackups.Module) {
+	storagesModule.SubscribeToStorageDeleting(instanceBackupsModule.OnStorageDeleting)
+}
+
+// subscribeToStorageEvents lets the backup configs refuse to move a storage that a database
 // outside the target workspace uses.
-func subscribeToStorageTransferring(storagesModule storages.Module, backupsModule backups.Module) {
+func subscribeToStorageEvents(storagesModule storages.Module, backupsModule backups.Module) {
 	storagesModule.SubscribeToStorageTransferring(backupsModule.OnStorageTransferring)
+	storagesModule.SubscribeToLocalFileRegistering(backupsModule.OnLocalFileRegistering)
 }
 
 type databaseSubscriptions struct {
-	Databases    databases.Module
-	Backups      backups.Module
-	Verification verification.Module
-	Healthcheck  healthcheck.Module
+	Databases       databases.Module
+	Backups         backups.Module
+	Verification    verification.Module
+	Healthcheck     healthcheck.Module
+	InstanceBackups instancebackups.Module
 }
 
 func subscribeToDatabaseEvents(subscriptions databaseSubscriptions) {
@@ -51,6 +68,7 @@ func subscribeToDatabaseEvents(subscriptions databaseSubscriptions) {
 	subscriptions.Databases.SubscribeToDatabaseDeleting(subscriptions.Backups.OnDatabaseDeleting)
 	subscriptions.Databases.SubscribeToDatabaseDeleting(subscriptions.Verification.OnDatabaseDeleting)
 	subscriptions.Databases.SubscribeToDatabaseCreated(subscriptions.Healthcheck.OnDatabaseCreated)
+	subscriptions.Databases.SubscribeToDatabaseCreated(subscriptions.InstanceBackups.OnDatabaseCreated)
 	subscriptions.Databases.SubscribeToDatabaseCopied(subscriptions.Healthcheck.OnDatabaseCopied)
 	subscriptions.Databases.SubscribeToDatabaseDeleting(subscriptions.Healthcheck.OnDatabaseDeleting)
 }
@@ -58,4 +76,5 @@ func subscribeToDatabaseEvents(subscriptions databaseSubscriptions) {
 func subscribeToLogicalBackupEvents(backupsModule backups.Module, verificationModule verification.Module) {
 	backupsModule.SubscribeToLogicalBackupCompleted(verificationModule.OnLogicalBackupCompleted)
 	backupsModule.SubscribeToLogicalBackupsDeleting(verificationModule.OnLogicalBackupsDeleting)
+	backupsModule.SubscribeToPhysicalBackupCompleted(verificationModule.OnPhysicalBackupCompleted)
 }

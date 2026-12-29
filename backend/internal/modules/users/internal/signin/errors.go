@@ -6,9 +6,7 @@ import (
 	"databasus-backend/internal/lib/apierror"
 )
 
-// ErrInvalidSession is every reason a session token does not sign anybody in. The access check
-// answers it with 401 unauthenticated.
-var ErrInvalidSession = errors.New("the session is not valid")
+var ErrInvalidCredential = errors.New("the credential does not identify an active user")
 
 var (
 	ErrRateLimited = &apierror.Problem{
@@ -26,9 +24,9 @@ var (
 		Detail: "the password is incorrect",
 		Errors: nil,
 	}
-	ErrRegistrationIncomplete = &apierror.Problem{
-		Code:   apierror.CodeRegistrationIncomplete,
-		Detail: "incomplete registration",
+	ErrInvitationNotFound = &apierror.Problem{
+		Code:   apierror.CodeInvitationNotFound,
+		Detail: "the invitation does not exist or expired",
 		Errors: nil,
 	}
 	ErrPasswordNotSet = &apierror.Problem{
@@ -84,6 +82,11 @@ var (
 	ErrSignInCodeIncorrect = &apierror.Problem{
 		Code:   apierror.CodeSignInCodeIncorrect,
 		Detail: "the code is incorrect",
+		Errors: nil,
+	}
+	ErrPendingSignInNotResendable = &apierror.Problem{
+		Code:   apierror.CodePendingSignInNotResendable,
+		Detail: "this sign-in waits for an authenticator app code, which is never sent",
 		Errors: nil,
 	}
 	ErrSignInCodeResentTooSoon = &apierror.Problem{

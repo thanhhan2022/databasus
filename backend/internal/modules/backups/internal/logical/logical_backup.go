@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 
 	files_utils "databasus-backend/internal/lib/filename"
 	"databasus-backend/internal/modules/backups/internal/config"
@@ -32,38 +33,41 @@ const (
 	VerificationStatusVerificationFailed VerificationStatus = "VERIFICATION_FAILED"
 )
 
-// metadataSuffix names the sidecar file that holds the encryption metadata next to the backup file.
-const metadataSuffix = ".metadata"
-
 type LogicalBackup struct {
 	ID         uuid.UUID
 	DatabaseID uuid.UUID
-	StorageID  uuid.UUID
-	// FileName is unique per attempt, so a retry never addresses a file a pending deletion owns.
-	FileName    string
+	// The order of the config's current list, then the others. A running backup has only its primary
+	// copy.
+	Copies      []BackupCopy `gorm:"-"`
 	Status      Status
 	FailMessage *string
 	// The sizes are megabytes of the stored file and of the database before the dump.
 	BackupSizeMb      float64
 	BackupRawDbSizeMb float64
-	BackupDurationMs  int64
-	Encryption        config.Encryption
-	EncryptionSalt    *string
-	EncryptionIV      *string
+	// BackupLargestIndexSizesMb holds the sizes of the largest dumped indexes in megabytes, largest
+	// first. It is nil when they were not recorded and empty when the dumped tables have no index.
+	BackupLargestIndexSizesMb pq.Float64Array `gorm:"type:double precision[]"`
+	BackupDurationMs          int64
+	Encryption                config.Encryption
+	EncryptionSalt            *string
+	EncryptionIV              *string
 	// TimescaledbVersion is the source's TimescaleDB version at backup time, empty without the
 	// extension. A non-empty one makes the restore run the TimescaleDB procedure.
-	TimescaledbVersion        string
+	TimescaledbVersion string
+	// DatabaseVersion is the version of the server the dump was taken from, whose client wrote it.
+	// The restore guard and verification compare with it. It is empty for SQLite, which has no
+	// server version.
+	DatabaseVersion           string
 	RestoreVerificationStatus VerificationStatus
 	CreatedAt                 time.Time
 }
 
-// GetStoredBackup names the stored file of the backup for the pipeline. An encrypted backup without
-// its header reads as one without encryption and fails to decrypt nothing, so it is an error.
+// An encrypted backup without its salt and IV would be read as unencrypted and fail to decrypt, so it
+// is an error.
 func (b LogicalBackup) GetStoredBackup() (pipeline.StoredBackup, error) {
 	storedBackup := pipeline.StoredBackup{
 		BackupID:         b.ID,
-		StorageID:        b.StorageID,
-		FileName:         b.FileName,
+		Files:            b.getStoredCopyFiles(),
 		EncryptionHeader: nil,
 	}
 
@@ -80,13 +84,23 @@ func (b LogicalBackup) GetStoredBackup() (pipeline.StoredBackup, error) {
 	return storedBackup, nil
 }
 
-// getStoredFiles names the backup file and its metadata sidecar, which every removal deletes
-// together.
-func (b LogicalBackup) getStoredFiles() []storages.StoredFileReference {
-	return []storages.StoredFileReference{
-		{StorageID: b.StorageID, FileName: b.FileName},
-		{StorageID: b.StorageID, FileName: b.FileName + metadataSuffix},
+func (b LogicalBackup) getStoredCopyFiles() []storages.StoredFileReference {
+	storedFiles := make([]storages.StoredFileReference, 0, len(b.Copies))
+	for _, backupCopy := range b.Copies {
+		if backupCopy.Status == CopyStatusStored {
+			storedFiles = append(storedFiles, backupCopy.getStoredFile())
+		}
 	}
+
+	return storedFiles
+}
+
+func (b LogicalBackup) getPrimaryCopy() (BackupCopy, bool) {
+	if len(b.Copies) == 0 {
+		return BackupCopy{}, false
+	}
+
+	return b.Copies[0], true
 }
 
 // newFileName names the stored file of one backup attempt. The ID makes it unique per attempt.

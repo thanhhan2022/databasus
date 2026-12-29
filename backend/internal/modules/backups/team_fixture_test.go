@@ -21,10 +21,10 @@ type team struct {
 	workspace apiclient.Workspace
 }
 
-func newTeam(t *testing.T) team {
+func newTeam(t *testing.T, options ...apptest.Option) team {
 	t.Helper()
 
-	app := apptest.New(t)
+	app := apptest.New(t, options...)
 	admin := app.CreateAdmin(t)
 	owner := app.CreateNonAdminUser(t, admin)
 
@@ -55,6 +55,18 @@ func (tm team) insertLogicalDatabase(t *testing.T) uuid.UUID {
 	t.Helper()
 
 	return tm.app.InsertDatabase(t, tm.workspace.Id)
+}
+
+func (tm team) insertSqliteDatabase(t *testing.T) uuid.UUID {
+	t.Helper()
+
+	return tm.app.InsertSqliteDatabase(t, tm.workspace.Id)
+}
+
+func (tm team) insertFilesDatabase(t *testing.T) uuid.UUID {
+	t.Helper()
+
+	return tm.app.InsertFilesDatabase(t, tm.workspace.Id, []string{"/srv/app"}, []string{})
 }
 
 func (tm team) createLocalStorage(t *testing.T) uuid.UUID {
@@ -222,7 +234,7 @@ func newLogicalBackupConfigInput(
 
 	return apiclient.BackupConfigInput{
 		IsBackupsEnabled: true,
-		StorageId:        storageID,
+		Storages:         apptest.ToOptionalStorageInputs(storageID),
 		Encryption:       apiclient.BackupEncryptionNONE,
 		Settings:         fromLogicalBackupSettings(t, logical),
 	}

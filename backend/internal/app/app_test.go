@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"databasus-backend/internal/lib/crypto"
 	"databasus-backend/internal/lib/database"
 	"databasus-backend/internal/lib/testdb"
+	"databasus-backend/internal/lib/testfiles"
 	"databasus-backend/migrations"
 )
 
@@ -50,6 +52,11 @@ func TestNew(t *testing.T) {
 		assert.Contains(t, err.Error(), strconv.Itoa(newerMigrationVersion))
 		assert.Contains(t, err.Error(), getNewestMigrationVersion(t))
 		assert.Contains(t, err.Error(), "after an upgrade is not supported")
+		assert.Contains(t, err.Error(), "it deletes every account, every setting, the master key")
+		assert.Contains(t, err.Error(), "sudo rm -rf -- ./databasus-data")
+		assert.Contains(t, err.Error(), "docker volume rm <data-volume>")
+		assert.Contains(t, err.Error(), "docker rm -f -v databasus")
+		assert.Contains(t, err.Error(), "If DATABASE_DSN points to an external database")
 	})
 
 	t.Run(
@@ -143,10 +150,14 @@ func newTestEnvironment(t *testing.T, databaseDsn string) *Environment {
 
 	environment, err := LoadEnvironment(t.Context(), newIsolatedLoadSpec(t, true))
 	require.NoError(t, err)
+	if runtime.GOOS == "windows" {
+		environment.Config.DesktopProfile = t.TempDir()
+	}
+	logging := environment.Logging
 	t.Cleanup(func() {
 		flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
 		defer cancelFlush()
-		require.NoError(t, environment.Logging.Shutdown(flushCtx))
+		require.NoError(t, logging.Shutdown(flushCtx))
 	})
 	return environment
 }
@@ -230,8 +241,7 @@ func makeDataDirectoryReadOnly(t *testing.T, environment *Environment) {
 	}
 
 	dataDirectory := filepath.Dir(environment.Config.SecretKeyPath)
-	require.NoError(t, os.Chmod(dataDirectory, 0o500))
-	t.Cleanup(func() { _ = os.Chmod(dataDirectory, 0o755) })
+	testfiles.RefuseNewFiles(t, dataDirectory)
 }
 
 func skipUnderRoot(t *testing.T) {

@@ -30,12 +30,12 @@ func (s *Service) UpdateProfile(
 	actor identity.Actor,
 	userID uuid.UUID,
 	update ProfileUpdate,
-) (identity.User, error) {
+) (UserWithAuthenticatorApp, error) {
 	if actor.UserID != userID {
-		return identity.User{}, ErrNotOwnUser
+		return UserWithAuthenticatorApp{}, ErrNotOwnUser
 	}
 
-	var updatedUser UserRecord
+	var updatedUserWithApp UserWithAuthenticatorApp
 
 	err := s.transactor.Transaction(ctx, func(ctx context.Context) error {
 		user, isFound, err := s.repository.getByID(ctx, userID)
@@ -61,17 +61,24 @@ func (s *Service) UpdateProfile(
 			return err
 		}
 
-		updatedUser = user
+		updatedUser := user
 		updatedUser.Name = update.Name
 		updatedUser.Email = update.Email
 
-		return s.recordProfileChanges(ctx, user, updatedUser)
+		err = s.recordProfileChanges(ctx, user, updatedUser)
+		if err != nil {
+			return err
+		}
+
+		updatedUserWithApp, err = s.withAuthenticatorApp(ctx, updatedUser.ToUser())
+
+		return err
 	})
 	if err != nil {
-		return identity.User{}, err
+		return UserWithAuthenticatorApp{}, err
 	}
 
-	return updatedUser.ToUser(), nil
+	return updatedUserWithApp, nil
 }
 
 func (s *Service) ChangePassword(
@@ -110,11 +117,19 @@ func (s *Service) ChangePassword(
 	})
 }
 
-// Run inside the caller's transaction so an audit failure also rolls back the password version.
+// ReplacePassword ends every session of the user, so each device signs in again with the new
+// password. Every password change passes through it: the profile, the host console and the emailed
+// reset. Run inside the caller's transaction so an audit failure also restores the old password and
+// sessions.
 func (s *Service) ReplacePassword(ctx context.Context, user UserRecord, hashedPassword, auditMessage string) error {
 	err := s.repository.updatePassword(ctx, passwordReplacement{
 		userID: user.ID, hashedPassword: hashedPassword, createdAt: s.clock.Now(),
 	})
+	if err != nil {
+		return err
+	}
+
+	err = s.sessions.EndUserSessions(ctx, user.ID)
 	if err != nil {
 		return err
 	}

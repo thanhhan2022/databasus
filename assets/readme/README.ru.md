@@ -9,12 +9,16 @@
   [![MySQL](https://img.shields.io/badge/MySQL-4479A1?logo=mysql&logoColor=white)](https://www.mysql.com/)
   [![MariaDB](https://img.shields.io/badge/MariaDB-003545?logo=mariadb&logoColor=white)](https://mariadb.org/)
   [![MongoDB](https://img.shields.io/badge/MongoDB-47A248?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
+  [![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
   <br />
   [![Apache 2.0 License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](../../LICENSE)
   [![Docker Pulls](https://img.shields.io/docker/pulls/databasus/databasus?color=brightgreen)](https://hub.docker.com/r/databasus/databasus)
   [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey)](https://github.com/databasus/databasus)
   [![Self Hosted](https://img.shields.io/badge/self--hosted-yes-brightgreen)](https://github.com/databasus/databasus)
   [![Open Source](https://img.shields.io/badge/open%20source-❤️-red)](https://github.com/databasus/databasus)
+  <br />
+  [![Discord](https://img.shields.io/badge/Discord-join%20us-5865F2?logo=discord&logoColor=white)](https://databasus.com/discord)
+  [![Telegram](https://img.shields.io/badge/Telegram-join%20us-26A5E4?logo=telegram&logoColor=white)](https://t.me/databasus_community)
 
   <p>
     <a href="../../README.md">English</a> •
@@ -36,7 +40,33 @@
   <p style="margin-top: 20px; margin-bottom: 20px; font-size: 1.2em;">
     <a href="https://databasus.com/ru/" target="_blank"><strong>🌐 Сайт Databasus</strong></a>
   </p>
-  
+
+  <table align="center">
+    <tr>
+      <th align="center">Для серверов</th>
+      <th align="center">Для компьютеров</th>
+    </tr>
+    <tr>
+      <td align="center">
+        <a href="#вариант-1-скрипт-установки-рекомендуется-только-linux"><img src="../installers/script.svg" alt="Script" width="80" height="36"/></a>
+        <a href="#вариант-2-обычный-docker-run"><img src="../installers/docker.svg" alt="Docker" width="88" height="36"/></a>
+        <a href="#вариант-3-docker-compose"><img src="../installers/compose.svg" alt="Docker Compose" width="150" height="36"/></a>
+        <a href="#вариант-4-kubernetes-через-helm"><img src="../installers/helm.svg" alt="Helm" width="76" height="36"/></a>
+      </td>
+      <td align="center">
+        <a href="https://databasus.com/ru/installation/?os=windows#desktop-download"><img src="../../website/public/images/installation/windows.svg" alt="Windows" title="Windows" width="30" height="30"/></a>
+        <a href="https://databasus.com/ru/installation/?os=ubuntu#desktop-download"><img src="../../website/public/images/installation/ubuntu.svg" alt="Ubuntu" title="Ubuntu" width="30" height="30"/></a>
+        <a href="https://databasus.com/ru/installation/?os=debian#desktop-download"><img src="../../website/public/images/installation/debian.svg" alt="Debian" title="Debian" width="30" height="30"/></a>
+        <a href="https://databasus.com/ru/installation/?os=fedora#desktop-download"><img src="../../website/public/images/installation/fedora.svg" alt="Fedora" title="Fedora" width="30" height="30"/></a>
+        <a href="https://databasus.com/ru/installation/?os=arch#desktop-download"><img src="../../website/public/images/installation/arch.svg" alt="Arch Linux" title="Arch Linux" width="30" height="30"/></a>
+        <a href="https://databasus.com/ru/installation/?os=rocky#desktop-download"><img src="../../website/public/images/installation/rocky.svg" alt="Rocky Linux" title="Rocky Linux" width="30" height="30"/></a>
+        <a href="https://databasus.com/ru/installation/?os=alma#desktop-download"><img src="../../website/public/images/installation/alma.svg" alt="AlmaLinux" title="AlmaLinux" width="30" height="30"/></a>
+        <a href="https://databasus.com/ru/installation/?os=centos#desktop-download"><img src="../../website/public/images/installation/centos.svg" alt="CentOS" title="CentOS" width="30" height="30"/></a>
+        <a href="https://databasus.com/ru/installation/?os=opensuse#desktop-download"><img src="../../website/public/images/installation/opensuse.svg" alt="openSUSE" title="openSUSE" width="30" height="30"/></a>
+      </td>
+    </tr>
+  </table>
+
   <img src="../dashboard-dark.svg" alt="Databasus Dark Dashboard" width="800" style="margin-bottom: 10px;"/>
 
   <img src="../dashboard.svg" alt="Databasus Dashboard" width="800"/>
@@ -52,6 +82,7 @@
   - **Полные**: самодостаточная копия кластера целиком
   - **Инкрементальные**: хранят только изменения с прошлого полного бекапа, поэтому остаются маленькими и быстрыми
   - **Стриминг WAL**: непрерывно захватывает поток записи базы и дает Point-in-time recovery (PITR). Сделан для аварийного восстановления с почти нулевой потерей данных
+  - **Высокая доступность (HA)**: поддерживает смену timeline после переключения primary в кластерах Patroni и CloudNativePG (CNPG) без разрывов: WAL и цепочка инкрементальных бекапов продолжаются на новом timeline
 - **Логические**: нативный дамп базы в бинарном формате конкретного движка (со сжатием, пригоден для параллельного восстановления)
 
 ### 🔄 **Бекапы по расписанию**
@@ -79,8 +110,12 @@ Databasus по-настоящему восстанавливает бекап, �
 ### 🗄️ **Разные хранилища** <a href="https://databasus.com/ru/storages/">(смотреть все)</a>
 
 - **Локальное хранилище**: держите бекапы на своем VPS или сервере
-- **Облачные хранилища**: S3, Cloudflare R2, Azure Blob Storage, NAS, FTP, SFTP и другие
+- **Облачные хранилища**: S3, Azure Blob Storage, NAS, FTP, SFTP, Cloudflare R2, Neon Object Storage и другие
+- **Правило 3-2-1-1-0**: поддерживает три копии на двух разных носителях, одну вне площадки, одну неизменяемую (включите Object Lock на стороне провайдера) и ноль ошибок, что подтверждает проверка восстановления
 - **Безопасно**: все данные остаются под вашим контролем
+- **Несколько хранилищ сразу**: каждый бекап копируется во все хранилища базы. Вы не зависите от одного облака или региона, а потеря одного хранилища не оставит вас без бекапов
+
+<img src="../databasus-cloud-independence.gif" alt="How backups to several clouds keep Databasus independent of one cloud or region" width="800" loading="lazy"/>
 
 ### 📱 **Уведомления** <a href="https://databasus.com/ru/notifiers/">(смотреть все)</a>
 
@@ -94,7 +129,7 @@ Databasus по-настоящему восстанавливает бекап, �
 - **Хранилище с нулевым доверием**: бекапы зашифрованы и бесполезны для злоумышленника, поэтому их можно спокойно держать в общих хранилищах вроде S3, Azure Blob Storage и других
 - **Шифрование секретов**: любые чувствительные данные шифруются и никогда не раскрываются, даже в логах и сообщениях об ошибках
 - **Доступ только на чтение**: по умолчанию Databasus работает под read-only пользователем и не хранит ничего, что позволило бы изменить ваши данные
-- **Двухфакторная аутентификация**: вход по паролю можно закрыть шестизначным кодом, который приходит на почту аккаунта. Вход через Google или GitHub по-прежнему опирается на проверки самих провайдеров
+- **Двухфакторная аутентификация**: для входа можно требовать код из письма или код из приложения-аутентификатора (TOTP)
 
 ### 👥 **Подходит командам** <a href="https://databasus.com/ru/access-management/">(документация)</a>
 
@@ -112,10 +147,13 @@ Databasus по-настоящему восстанавливает бекап, �
 
 ### 💾 **Поддерживаемые базы данных**
 
-- **PostgreSQL**: 14, 15, 16, 17 и 18 (физические и логические)
-- **MySQL**: 5.7, 8.0, 8.4, 9 и 26 (только логические)
-- **MariaDB**: 5.5, 10, 11, 12 и 13 (только логические)
-- **MongoDB**: 4.2+, 5, 6, 7, 8 и 9 (только логические)
+- **PostgreSQL**: с 12 по 16 (логические), с 17 по 19 (логические и физические)
+- **MySQL**: 5.7, 8.0, 8.4, 9 и 26
+- **MariaDB**: 5.5, 10, 11, 12 и 13
+- **MongoDB**: 4.2+, 5, 6, 7, 8 и 9
+- **SQLite**: 3
+- **Облачный PostgreSQL**: [Neon](https://databasus.com/ru/faq/neon/) и [Supabase](https://databasus.com/ru/faq/supabase/)
+- **Файлы и папки**: если рядом с базой лежит что-то еще, что нужно бекапить, например код или конфиги
 
 ### 🐳 **Self-hosted и безопасно**
 
@@ -283,11 +321,25 @@ docker exec -it databasus ./main --list-admins
 docker exec -it databasus ./main --create-user --email="ops@example.com" --password="YourSecurePassword123" --role=admin
 ```
 
-`--role` принимает `admin` или `member`, пароль должен быть не короче 8 символов, а `--name` задает отображаемое имя, если оно нужно. На инстансе, где еще нет ни одной учетной записи, первая должна создаваться с `--role=admin` и станет администратором инстанса. Повторный запуск для той же учетной записи ничего не меняет, поэтому команду можно выполнять при каждом деплое; пароль меняйте через `--new-password`.
+`--role` принимает `admin` или `member`, пароль должен быть не короче 8 символов, а `--name` задает отображаемое имя, если оно нужно. На инстансе, где еще нет ни одной учетной записи, первая должна создаваться с `--role=admin` и станет администратором инстанса. Для смены пароля используйте `--new-password`.
 
 ### 💾 Бекап самого Databasus
 
-После установки стоит еще и <a href="https://databasus.com/ru/faq/#backup-databasus">забекапить сам Databasus</a> или, как минимум, скопировать секретный ключ шифрования (это займет 30 секунд). Тогда вы сможете восстановиться из своих зашифрованных бекапов, даже если потеряете доступ к серверу с Databasus или он выйдет из строя.
+Databasus устроен так, чтобы его можно было восстановить, даже если его собственный сервер пропадет или выйдет из строя. Он умеет бекапить сам себя и помогает сохранить ключ:
+
+<img src="../databasus-self-backup.gif" alt="How Databasus restores itself from its own backup" width="800" loading="lazy"/>
+
+**Databasus бекапит себя по умолчанию.** Новая инсталляция защищена из коробки, так что думать, как отдельно бекапить сам Databasus, не придется.
+
+- **Куда:** копия внутренней базы сохраняется в те же хранилища, что и бекапы ваших баз.
+- **Почему это безопасно:** копия зашифрована мастер-ключом, поэтому ее можно хранить рядом с остальными бекапами.
+- **Выбор хранилищ:** чтобы не бекапить в какие-то хранилища, исключите их в **Databasus settings → Databasus backups**. Чтобы выбрать хранилища самому, выключите там **Back up to every storage**.
+
+**Сохраните мастер-ключ отдельно.** Databasus предложит скачать его при первом входе, а еще он хранится в файле `./databasus-data/secret.key`. Без него не расшифровать ни бекапы Databasus, ни бекапы ваших баз. Храните его так же, как резервные коды двухфакторной аутентификации: в надежном месте и не на сервере Databasus.
+
+Лучше выбрать удаленное хранилище, а не локальный диск на том же сервере.
+
+Подробнее — в [инструкции, как забекапить и восстановить Databasus](https://databasus.com/ru/faq/#backup-databasus).
 
 ---
 
@@ -301,7 +353,19 @@ docker exec -it databasus ./main --create-user --email="ops@example.com" --passw
 - **Тесты восстановления** проходят полный цикл создания бекапа и восстановления на настоящих контейнерах баз данных для каждой поддерживаемой СУБД и мажорной версии.
 - **Условия выпуска** требуют успешного прохождения тестов, сборок и проверок безопасности. Открытые критичные находки CodeQL в анализе релиза блокируют публикацию.
 
-Эти проверки дополняют регулярные аудиты Codex Security от OpenAI. Об уязвимостях сообщайте конфиденциально по [SECURITY.md](https://github.com/databasus/databasus?tab=security-ov-file#readme); такие сообщения мы разбираем в первую очередь.
+Помимо этих проверок, Databasus регулярно проверяется пентестерами и AI-инструментами безопасности. Об уязвимостях сообщайте конфиденциально по [SECURITY.md](https://github.com/databasus/databasus?tab=security-ov-file#readme); такие сообщения мы разбираем в первую очередь.
+
+Исправленные уязвимости мы публикуем как advisories, с CVE там, где он присвоен, на [странице Security репозитория](https://github.com/databasus/databasus/security). Опубликованные advisories показывают, что продуктом активно занимаются, а его надежность закалена реальной эксплуатацией. Каждый advisory на этой странице — дыра, которую нашли и закрыли раньше атакующих. Инструментам, которые никто не проверяет, публиковать нечего. Это не значит, что им нечего чинить: просто там еще никто не искал.
+
+### Требования к S3 Object Lock
+
+Указывайте срок только для бакета с включенным Object Lock без срока по умолчанию. Databasus проверяет необратимую защиту COMPLIANCE каждой версии с начала загрузки. Если оставить поле пустым, действуют правила бакета. Databasus проверит защиту при удалении. Перед сменой правил приостановите загрузки и проверки подключения и дождитесь завершения записи. Между проверкой и записью явный срок может перекрыть новое правило.
+
+Разрешите читать настройки Object Lock, сроки защиты и статус Legal Hold, задавать сроки, просматривать список версий, читать и удалять их. Если при загрузке вы не указали минимальный срок, Databasus может удалить запись из каталога, даже когда S3 запрещает или не поддерживает чтение этих правил. Из-за скрытой блокировки часть файлов может остаться в бакете, а возможность восстановить бекап будет потеряна навсегда.
+
+Если вы задали минимальный срок защиты и Databasus не смог выяснить, сохранил ли S3 объект, запись завершится ошибкой, а задача очистки останется в очереди. Если поле срока пустое, при потере ответа Databasus может повторить попытку и успешно завершить загрузку. При потере ответа, блокировке или риске удалить замененный файл тестовые файлы могут остаться. Удалите их после окончания защиты.
+
+Перед обновлением сверьте адрес хранилища для всех файлов и задач очистки. Прежние адреса восстановить нельзя. Если бакет менялся, можно безвозвратно удалить одноименные версии в другом бакете. При миграции Databasus запишет текущий адрес для существующих файлов и задач удаления без истории адресов.
 
 ---
 
@@ -311,4 +375,7 @@ docker exec -it databasus ./main --create-user --email="ops@example.com" --passw
 
 ## 💬 Сообщество
 
-Вступайте в наше большое сообщество разработчиков, DBA и DevOps-инженеров в Telegram: [@databasus_community](https://t.me/databasus_community).
+Вступайте в наше большое сообщество разработчиков, DBA и DevOps-инженеров. Общаемся в Telegram [@databasus_community](https://t.me/databasus_community) и в [Discord](https://databasus.com/discord).
+
+- [Databasus в официальной вики PostgreSQL](https://wiki.postgresql.org/wiki/Ecosystem:Backup#Databasus_-_PostgreSQL_backup_tool)
+- [Databasus в каталоге CNCF Landscape](https://landscape.cncf.io/?item=app-definition-and-development--database--databasus)

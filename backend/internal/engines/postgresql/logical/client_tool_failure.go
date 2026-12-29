@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
+
+	"databasus-backend/internal/engines/clienttools"
 )
 
 // The exit codes pg_dump and pg_restore report. -1073741819 is 0xC0000005, an access violation.
@@ -40,7 +41,7 @@ func (f clientToolFailure) getGenericMessage() string {
 		runErr = exitErr
 	}
 
-	return fmt.Sprintf("%s failed: %v – stderr: %s", filepath.Base(f.toolPath), runErr, f.stderr)
+	return fmt.Sprintf("%s failed: %v – stderr: %s", clienttools.GetCommandName(f.toolPath), runErr, f.stderr)
 }
 
 func (f clientToolFailure) getAccessViolationMessage() string {
@@ -48,7 +49,7 @@ func (f clientToolFailure) getAccessViolationMessage() string {
 		"%s crashed with access violation (0xC0000005). "+
 			"This may indicate incompatible PostgreSQL version, corrupted installation, or connection issues. "+
 			"stderr: %s",
-		filepath.Base(f.toolPath),
+		clienttools.GetCommandName(f.toolPath),
 		f.stderr,
 	)
 }
@@ -85,7 +86,7 @@ func classifyDumpFailure(ctx context.Context, failure clientToolFailure, passwor
 				"4) Network connectivity issues, "+
 				"5) PostgreSQL server not running. "+
 				"Command executed: %s",
-			filepath.Base(failure.toolPath),
+			clienttools.GetCommandName(failure.toolPath),
 			failure.getCommandLine(),
 		)
 	case exitCode == exitCodeAccessViolation:
@@ -104,6 +105,14 @@ func classifyDumpFailure(ctx context.Context, failure clientToolFailure, passwor
 
 func classifyDumpConnectionFailure(stderr, password string) error {
 	switch {
+	// pg_dump refuses a server newer than itself. A backup detects the version before it picks the
+	// client, so this happens only when the server changes between the detection and the dump.
+	case containsIgnoreCase(stderr, "server version mismatch"):
+		return fmt.Errorf(
+			"PostgreSQL server and client versions do not match: the server was upgraded after the backup "+
+				"read its version. The next backup picks the client of the new version. stderr: %s",
+			stderr,
+		)
 	case containsIgnoreCase(stderr, "pg_hba.conf"):
 		return fmt.Errorf(
 			"PostgreSQL connection rejected by server configuration (pg_hba.conf). "+
@@ -171,7 +180,7 @@ func classifyRestoreFailure(failure clientToolFailure, databaseNames restoreData
 				"5) PostgreSQL server not running, "+
 				"6) Backup file is corrupted or incompatible. "+
 				"Command executed: %s",
-			filepath.Base(failure.toolPath),
+			clienttools.GetCommandName(failure.toolPath),
 			failure.getCommandLine(),
 		)
 	case exitCode == exitCodeAccessViolation:

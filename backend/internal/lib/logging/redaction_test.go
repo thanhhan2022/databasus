@@ -1,8 +1,10 @@
 package logging
 
 import (
+	"errors"
 	"log/slog"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,6 +101,26 @@ func Test_RedactAttr_WithHarmlessKey_LeavesValueAlone(t *testing.T) {
 	assert.Equal(t, "db-42", redactedAttr.Value.String())
 }
 
+func TestRedactError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("removes credentials", func(t *testing.T) {
+		t.Parallel()
+
+		redactedError := RedactError(errors.New("dial postgres://admin:hunter2@db:5432 failed"), 500)
+
+		assert.NotContains(t, redactedError, "hunter2")
+	})
+
+	t.Run("cuts the text to the limit in runes", func(t *testing.T) {
+		t.Parallel()
+
+		redactedError := RedactError(errors.New(strings.Repeat("ж", 20)), 10)
+
+		assert.Equal(t, strings.Repeat("ж", 10), redactedError)
+	})
+}
+
 func Test_RedactMessage_WithUrlCredentials_ReplacesUserAndPassword(t *testing.T) {
 	redactedMessage := redactMessage("restoring from mongodb://admin:hunter2@cluster0.example.net/db")
 
@@ -131,6 +153,25 @@ func Test_RedactMessage_WithBearerHeader_RemovesCredential(t *testing.T) {
 
 	assert.NotContains(t, scrubbed, "eyJhbGciOiJIUzI1NiJ9.abc.def")
 	assert.Contains(t, scrubbed, "Bearer")
+}
+
+func Test_RedactMessage_WithAWSSignatureHeader_RemovesAccessKeyAndSignature(t *testing.T) {
+	scrubbed := redactMessage(
+		"request failed with Authorization: AWS4-HMAC-SHA256 Credential=AKIAHEADERLEAK/20261128/us-east-1/s3/aws4_request, " +
+			"SignedHeaders=host;x-amz-date, Signature=0c4fheadersignature",
+	)
+
+	assert.NotContains(t, scrubbed, "AKIAHEADERLEAK")
+	assert.NotContains(t, scrubbed, "0c4fheadersignature")
+	assert.Contains(t, scrubbed, "AWS4-HMAC-SHA256")
+}
+
+func Test_RedactMessage_WithCommaInPassword_RemovesWholePassword(t *testing.T) {
+	scrubbed := redactMessage("login failed for password=abc,def,ghi")
+
+	assert.NotContains(t, scrubbed, "abc")
+	assert.NotContains(t, scrubbed, "def")
+	assert.NotContains(t, scrubbed, "ghi")
 }
 
 func Test_RedactMessage_WithSchemelessTokenHeader_RemovesCredential(t *testing.T) {

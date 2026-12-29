@@ -38,10 +38,15 @@ type BackupSpec struct {
 type BackupResult struct {
 	// EncryptionHeader is nil for a backup stored without encryption.
 	EncryptionHeader *EncryptionHeader
-	// RawDatabaseSizeMb is 0 when the database's size could not be read before the dump.
-	RawDatabaseSizeMb  float64
-	TimescaledbVersion string
-	StoredSizeMb       float64
+	// RawDatabaseSizeMb is what the dump measured, or else the size read before the dump; 0 when
+	// neither is known.
+	RawDatabaseSizeMb float64
+	// LargestIndexSizesMb is nil when the index sizes were not read, as SizeEstimate describes.
+	LargestIndexSizesMb []float64
+	TimescaledbVersion  string
+	// DatabaseVersion is the server version whose client wrote the dump, empty for SQLite and Files.
+	DatabaseVersion string
+	StoredSizeMb    float64
 	// Receipt is what the publishing transaction spends to keep the stored file.
 	Receipt storages.WriteReceipt
 }
@@ -84,8 +89,9 @@ func (p *Pipeline) runBackup(ctx context.Context, spec BackupSpec) (BackupResult
 	}
 	defer dumpSource.Close()
 
-	rawSizeMb, _ := dumpSource.GetRawSizeMb(ctx)
+	sizeEstimate := dumpSource.GetSizeEstimate(ctx)
 	timescaledbVersion := dumpSource.GetTimescaleDBVersion(ctx)
+	databaseVersion := dumpSource.GetDatabaseVersion()
 
 	result, err := p.streamDumpToStorage(ctx, backupStream{
 		spec:        spec,
@@ -96,8 +102,13 @@ func (p *Pipeline) runBackup(ctx context.Context, spec BackupSpec) (BackupResult
 		return BackupResult{}, err
 	}
 
-	result.RawDatabaseSizeMb = rawSizeMb
+	if result.RawDatabaseSizeMb == 0 {
+		result.RawDatabaseSizeMb = sizeEstimate.RawDbSizeMb
+	}
+
+	result.LargestIndexSizesMb = sizeEstimate.LargestIndexSizesMb
 	result.TimescaledbVersion = timescaledbVersion
+	result.DatabaseVersion = databaseVersion
 
 	return result, nil
 }
@@ -136,8 +147,10 @@ func (p *Pipeline) streamDumpToStorage(runCtx context.Context, stream backupStre
 				StorageID: stream.spec.StorageID,
 				FileName:  stream.spec.FileName,
 			},
-			Source:    pipeReader,
-			OnFailure: cancel,
+			Source: pipeReader,
+			OnFailure: func(cause error) {
+				cancel(&StorageWriteError{StorageID: stream.spec.StorageID, Err: cause})
+			},
 		}),
 		err:    nil,
 		isDone: false,
@@ -153,7 +166,7 @@ func (p *Pipeline) streamDumpToStorage(runCtx context.Context, stream backupStre
 	})
 	defer stopReportingProgress()
 
-	dumpErr := stream.dumpSource.Dump(backupCtx, chain.input)
+	dumpResult, dumpErr := stream.dumpSource.Dump(backupCtx, chain.input)
 
 	err = finishBackupStream(backupRun{
 		runCtx:       runCtx,
@@ -161,6 +174,7 @@ func (p *Pipeline) streamDumpToStorage(runCtx context.Context, stream backupStre
 		chain:        chain,
 		storagePipe:  storagePipe,
 		storageWrite: storageWrite,
+		storageID:    stream.spec.StorageID,
 	}, dumpErr)
 
 	stopReportingProgress()
@@ -173,11 +187,13 @@ func (p *Pipeline) streamDumpToStorage(runCtx context.Context, stream backupStre
 	stream.spec.OnProgress(storedSizeMb)
 
 	return BackupResult{
-		EncryptionHeader:   encryptionHeader,
-		RawDatabaseSizeMb:  0,
-		TimescaledbVersion: "",
-		StoredSizeMb:       storedSizeMb,
-		Receipt:            <-storageWrite.write.Receipts,
+		EncryptionHeader:    encryptionHeader,
+		RawDatabaseSizeMb:   dumpResult.RawDbSizeMb,
+		LargestIndexSizesMb: nil,
+		TimescaledbVersion:  "",
+		DatabaseVersion:     "",
+		StoredSizeMb:        storedSizeMb,
+		Receipt:             <-storageWrite.write.Receipts,
 	}, nil
 }
 
@@ -187,6 +203,7 @@ type backupRun struct {
 	chain        *backupWriterChain
 	storagePipe  *storagePipeWriter
 	storageWrite *backgroundWriteResult
+	storageID    uuid.UUID
 }
 
 // finishBackupStream closes the chain and waits for the storage, then picks the error to report.
@@ -221,7 +238,8 @@ func finishBackupStream(run backupRun, dumpErr error) error {
 	case dumpErr != nil:
 		return pickInterruptionOr(run, dumpErr)
 	case saveErr != nil:
-		return pickInterruptionOr(run, fmt.Errorf("save to storage: %w", saveErr))
+		return pickInterruptionOr(run, fmt.Errorf("save to storage: %w",
+			&StorageWriteError{StorageID: run.storageID, Err: saveErr}))
 	default:
 		return nil
 	}

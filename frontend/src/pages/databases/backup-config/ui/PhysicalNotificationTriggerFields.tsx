@@ -5,7 +5,7 @@ import type { PhysicalDatabaseBackupType } from '@/entities/databases';
 import { getShownPhysicalNotificationTriggers } from '@/pages/databases/backup-config/model/getShownPhysicalNotificationTriggers';
 import type { PhysicalBackupConfigDraft } from '@/pages/databases/backup-config/model/PhysicalBackupConfigDraft';
 import {
-  type PhysicalNotificationTrigger,
+  PhysicalNotificationTrigger,
   PHYSICAL_NOTIFICATION_TRIGGER_LABEL_KEYS,
 } from '@/pages/databases/backup-config/model/PhysicalNotificationTrigger';
 

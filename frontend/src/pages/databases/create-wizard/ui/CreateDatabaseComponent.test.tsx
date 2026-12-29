@@ -65,9 +65,11 @@ const enterConnection = async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
 };
 
+// A logical database adds the storage to its list; a physical one picks its only storage.
+const storagePickerName = /^(Storage|Add storage)$/;
+
 const chooseStorage = async (name: string) => {
-  const storageLabel = await screen.findByText('Storage');
-  const select = storageLabel.parentElement!.querySelector('[role="combobox"]')!;
+  const select = await screen.findByRole('combobox', { name: storagePickerName });
 
   fireEvent.click(select);
   const option = await waitFor(() => {
@@ -79,11 +81,21 @@ const chooseStorage = async (name: string) => {
   fireEvent.click(option);
 };
 
+const replaceStorage = async (previousName: string, name: string) => {
+  await chooseStorage(name);
+
+  const removeButton = screen.queryByRole('button', { name: `Remove ${previousName}` });
+  if (removeButton) fireEvent.click(removeButton);
+};
+
 const getChosenStorageText = async () => {
-  const storageField = (await screen.findByText('Storage')).parentElement!;
+  const storagePicker = await screen.findByRole('combobox', { name: storagePickerName });
+  const storageField = storagePicker.closest('div.flex')!;
   await waitFor(() => expect(storageField.querySelector('[role="status"]')).toBeNull());
 
-  return storageField.querySelector('[role="combobox"]')!.textContent;
+  const storageList = screen.queryByRole('list', { name: 'Storages' });
+
+  return storageList ? storageList.textContent : storagePicker.textContent;
 };
 
 const declareWizardRequests = () =>
@@ -301,6 +313,21 @@ describe('CreateDatabaseComponent', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('shows the Files form with the SSH sign-in, one empty path and the patterns when Files is chosen', async () => {
+    renderWizard();
+
+    enterBaseInfo('Files');
+
+    expect(((await screen.findByLabelText('SSH host')) as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText('Path 1') as HTMLInputElement).value).toBe('');
+    expect(screen.queryByLabelText('Path 2')).toBeNull();
+    expect(screen.getByLabelText('Exclude')).toBeTruthy();
+    expect(screen.queryByText('Physical')).toBeNull();
+    expect(screen.queryByText('SSH tunnel')).toBeNull();
+    expect(screen.queryByText('Advanced settings')).toBeNull();
+    expect((getTestButton() as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it('advances to the read-only user step with the submitted connection settings', async () => {
     const limitedUserChecks: ApiComponents['schemas']['DatabaseSettingsTarget'][] = [];
     mockServer.use(
@@ -326,6 +353,121 @@ describe('CreateDatabaseComponent', () => {
       username: 'backup',
       password: 'secret',
       database: 'shop',
+    });
+  });
+
+  describe.each([
+    {
+      provider: 'Neon',
+      hostExample: 'ep-young-dew-123456.us-east-2.aws.neon.tech',
+      usernameExample: 'neondb_owner',
+      databaseExample: 'neondb',
+    },
+    {
+      provider: 'Supabase',
+      hostExample: 'aws-0-eu-central-1.pooler.supabase.com',
+      usernameExample: 'postgres.abcdefghijklmnop',
+      databaseExample: 'postgres',
+    },
+  ])('for $provider', ({ provider, hostExample, usernameExample, databaseExample }) => {
+    it('tests a logical PostgreSQL connection without asking for the backup type', async () => {
+      const sentTests = recordSettingsTests();
+      mockServer.use(
+        mockApi.post('/limited-user-checks', 200, { isAdvisable: false, privileges: [] }),
+      );
+      renderWizard();
+
+      enterBaseInfo(provider);
+      fireEvent.change(await screen.findByPlaceholderText(hostExample), {
+        target: { value: 'db.example.com' },
+      });
+      fireEvent.change(screen.getByPlaceholderText(usernameExample), {
+        target: { value: 'backup' },
+      });
+      fireEvent.change(screen.getByPlaceholderText(`Enter ${provider} password`), {
+        target: { value: 'secret' },
+      });
+      fireEvent.change(screen.getByPlaceholderText(databaseExample), {
+        target: { value: 'shop' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+
+      await waitFor(() => expect(sentTests).toHaveLength(1));
+      expect(screen.queryByText('Physical')).toBeNull();
+      expect(sentTests[0].settings).toMatchObject({
+        type: 'POSTGRES_LOGICAL',
+        host: 'db.example.com',
+        username: 'backup',
+        password: 'secret',
+        database: 'shop',
+      });
+    });
+
+    it('returns to the engine step with the provider still chosen', async () => {
+      renderWizard();
+
+      enterBaseInfo(provider);
+      await screen.findByPlaceholderText(hostExample);
+      fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+
+      expect(
+        (await screen.findByRole('button', { name: provider })).getAttribute('aria-pressed'),
+      ).toBe('true');
+      expect(screen.getByRole('button', { name: 'PostgreSQL' }).getAttribute('aria-pressed')).toBe(
+        'false',
+      );
+    });
+  });
+
+  describe('the Neon connection string', () => {
+    it('tests the direct host after a pooler connection string is pasted', async () => {
+      const sentTests = recordSettingsTests();
+      mockServer.use(
+        mockApi.post('/limited-user-checks', 200, { isAdvisable: false, privileges: [] }),
+      );
+      renderWizard();
+      stubClipboard(
+        async () =>
+          'postgresql://neondb_owner:neon-secret@ep-rough-mountain-123456-pooler.c-9.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require',
+      );
+
+      enterBaseInfo('Neon');
+      fireEvent.click(await screen.findByRole('button', { name: 'Paste from clipboard' }));
+      await screen.findByDisplayValue('ep-rough-mountain-123456.c-9.us-east-2.aws.neon.tech');
+      fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+
+      await waitFor(() => expect(sentTests).toHaveLength(1));
+      expect(sentTests[0].settings).toMatchObject({
+        type: 'POSTGRES_LOGICAL',
+        host: 'ep-rough-mountain-123456.c-9.us-east-2.aws.neon.tech',
+        username: 'neondb_owner',
+        password: 'neon-secret',
+        database: 'neondb',
+        sslMode: 'require',
+      });
+    });
+
+    it('reports a clipboard text that is not a connection string and fills nothing', async () => {
+      renderWizard();
+      stubClipboard(async () => 'not a string');
+
+      enterBaseInfo('Neon');
+      fireEvent.click(await screen.findByRole('button', { name: 'Paste from clipboard' }));
+
+      expect(await screen.findByText('Unrecognized connection string format')).toBeTruthy();
+      expect(
+        screen.getByPlaceholderText<HTMLInputElement>('ep-young-dew-123456.us-east-2.aws.neon.tech')
+          .value,
+      ).toBe('');
+    });
+
+    it('is not offered for Supabase', async () => {
+      renderWizard();
+
+      enterBaseInfo('Supabase');
+
+      expect(await screen.findByRole('button', { name: 'Parse from clipboard' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Paste from clipboard' })).toBeNull();
     });
   });
 
@@ -364,13 +506,15 @@ describe('CreateDatabaseComponent', () => {
     await reachNotifierStep('Archive');
 
     fireEvent.click(screen.getByRole('button', { name: 'Back' }));
-    await chooseStorage('Nightly');
+    await replaceStorage('Archive', 'Nightly');
     fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Complete' }));
 
     await waitFor(() => expect(onCreated).toHaveBeenCalled());
     expect(backupConfigUpdates).toHaveLength(1);
-    expect(backupConfigUpdates[0].storageId).toBe(nightlyStorage.id);
+    expect(backupConfigUpdates[0].storages.map((storage) => storage.storageId)).toEqual([
+      nightlyStorage.id,
+    ]);
   });
 
   it('starts the connection and backup configuration over when the engine changes', async () => {
@@ -558,11 +702,13 @@ describe('CreateDatabaseComponent', () => {
         fireEvent.click(getTestButton());
 
         await screen.findByRole('button', { name: 'Continue' });
-        expect(sentTests[0].settings.sshTunnel).toMatchObject({
-          isEnabled: true,
-          host: 'bastion.internal',
-          username: 'tunnel-user',
-          password: 'tunnel-secret',
+        expect(sentTests[0].settings).toMatchObject({
+          sshTunnel: {
+            isEnabled: true,
+            host: 'bastion.internal',
+            username: 'tunnel-user',
+            password: 'tunnel-secret',
+          },
         });
       });
 
@@ -582,7 +728,7 @@ describe('CreateDatabaseComponent', () => {
         fireEvent.click(getTestButton());
 
         await screen.findByRole('button', { name: 'Continue' });
-        expect(sentTests[0].settings.sshTunnel).toEqual(KEY_TUNNEL_REQUEST);
+        expect(sentTests[0].settings).toHaveProperty('sshTunnel', KEY_TUNNEL_REQUEST);
       });
 
       it('fills the fields from an imported connection string and asks for a test', async () => {
@@ -857,7 +1003,7 @@ describe('the backup configuration step of the wizard', () => {
       declareWizardRequests();
       const { rerenderWizard, user } = renderRerenderableWizard();
       await reachBackupStep();
-      await user.click(await screen.findByRole('combobox', { name: 'Storage' }));
+      await user.click(await screen.findByRole('combobox', { name: storagePickerName }));
       await user.click(await screen.findByRole('button', { name: 'Create new storage' }));
       const dialog = within(await screen.findByRole('dialog', { name: 'Add storage' }));
       await user.type(dialog.getByRole('textbox', { name: 'Name' }), 'Nested archive');
@@ -1113,6 +1259,19 @@ describe('completing the wizard', () => {
     });
 
     if (hasManualBackupStart) {
+      it('closes when the scheduler has already started the first logical backup', async () => {
+        declareCompletionServer(type);
+        mockServer.use(mockApi.post('/logical-backups', 409, buildProblem('already_running', 409)));
+        const { onCreated, onClose } = renderCompletableWizard();
+        await reachCompletionStep();
+
+        await clickComplete();
+
+        await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+        expect(onCreated).toHaveBeenCalledTimes(1);
+        expect(countRequests({ method: 'POST', path: backupStartPath })).toBe(1);
+      });
+
       it('sends only the backup start again when Complete follows a failed backup start', async () => {
         const completionServer = declareCompletionServer(type);
         completionServer.isBackupStartRefused = true;
@@ -1145,13 +1304,17 @@ describe('completing the wizard', () => {
       expect(screen.queryByRole('button', { name: 'Back' })).toBeNull();
 
       completionServer.isBackupConfigRefused = false;
-      await continueToNotifiers('Nightly');
+      await replaceStorage('Archive', 'Nightly');
+      fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
+      await screen.findByRole('button', { name: 'Complete' });
       await clickComplete();
 
       await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
       expect(countRequests({ method: 'POST', path: '/databases' })).toBe(1);
       expect(countRequests({ method: 'PUT', path: '/backup-configs/created-id' })).toBe(2);
-      expect(completionServer.sentBackupConfigs[1].storageId).toBe(nightlyStorage.id);
+      expect(
+        completionServer.sentBackupConfigs[1].storages.map((storage) => storage.storageId),
+      ).toEqual([nightlyStorage.id]);
     });
 
     if (hasManualBackupStart) {
@@ -1240,7 +1403,79 @@ describe('completing the wizard', () => {
     await clickComplete();
 
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-    expect(completionServer.sentCreations[0].settings.sshTunnel).toEqual(KEY_TUNNEL_REQUEST);
+    expect(completionServer.sentCreations[0].settings).toHaveProperty(
+      'sshTunnel',
+      KEY_TUNNEL_REQUEST,
+    );
+  });
+
+  it('creates a physical database with the replication-only user after the limit is set at the connection step', async () => {
+    const completionServer = declareCompletionServer(DatabaseType.POSTGRES_PHYSICAL);
+    const sentSlotWalLimits: ApiComponents['schemas']['DatabaseSettingsTarget'][] = [];
+    let testCount = 0;
+    mockServer.use(
+      http.post(`*${API_BASE_PATH}/database-tests`, () => {
+        testCount++;
+
+        return HttpResponse.json(
+          testCount === 1
+            ? { isConnected: false, reason: 'NO_SLOT_WAL_LIMIT', error: 'no limit' }
+            : { isConnected: true },
+        );
+      }),
+      mockApi.post('/slot-wal-limit-checks', 200, {
+        isLimitSet: false,
+        proposedLimitBytes: 10 * 1024 * 1024 * 1024,
+        canSetLimit: true,
+        hasOtherSlots: false,
+        isOtherSlotAboveProposedLimit: false,
+        isManagedService: false,
+      }),
+      http.post(`*${API_BASE_PATH}/slot-wal-limits`, async ({ request }) => {
+        sentSlotWalLimits.push(
+          (await request.json()) as ApiComponents['schemas']['DatabaseSettingsTarget'],
+        );
+
+        return HttpResponse.json({ limitBytes: 10 * 1024 * 1024 * 1024 }, { status: 201 });
+      }),
+      mockApi.post('/limited-user-checks', 200, { isAdvisable: true, privileges: [] }),
+      mockApi.post('/limited-users', 201, {
+        username: 'databasus_replicator',
+        password: 'generated-secret',
+        isForcedWalRotationAvailable: true,
+      }),
+    );
+    const { onClose } = renderCompletableWizard();
+    enterBaseInfo('PostgreSQL');
+    await choosePostgresBackupType('Physical');
+    fireEvent.change(await screen.findByPlaceholderText(/host$/), {
+      target: { value: 'db.example.com' },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/username$/), { target: { value: 'postgres' } });
+    fireEvent.change(screen.getByPlaceholderText(/password$/), {
+      target: { value: 'admin-secret' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Set 10 GB limit' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Yes, create replication-only user' }),
+    );
+    await continueToNotifiers('Archive');
+    await clickComplete();
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(sentSlotWalLimits).toHaveLength(1);
+    expect(sentSlotWalLimits[0].settings).toMatchObject({
+      username: 'postgres',
+      password: 'admin-secret',
+    });
+    expect(completionServer.sentCreations[0].settings).toMatchObject({
+      type: 'POSTGRES_PHYSICAL',
+      username: 'databasus_replicator',
+      password: 'generated-secret',
+    });
   });
 
   describe('when a limited user is suggested', () => {

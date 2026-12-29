@@ -5,17 +5,27 @@ import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router';
 
 import { useApplicationStartup } from '@/app/model/useApplicationStartup';
-import { useIsNewGitHubVersionAvailable } from '@/app/model/useIsNewGitHubVersionAvailable';
-import { CreateWorkspaceDialogComponent } from '@/app/ui/CreateWorkspaceDialogComponent';
+import { useRelease } from '@/app/model/useRelease';
+import { UpdateCard } from '@/app/ui/UpdateCard';
+import {
+  useInstanceBackupStatus,
+  useRefreshInstanceBackupStatus,
+} from '@/entities/instance-backups';
+import { DesktopContext, type InstanceSettings, TwoFactorRequirement } from '@/entities/users';
+import { CreateWorkspaceDialog } from '@/features/create-workspace';
 import { DatabasesPage } from '@/pages/databases';
-import { InstanceSettingsPage } from '@/pages/instance-settings';
+import {
+  INSTANCE_BACKUPS_HEADING_ID,
+  InstanceSettingsPage,
+  focusSettingsHeading,
+} from '@/pages/instance-settings';
+import { MasterKeyOnboardingPage } from '@/pages/master-key-onboarding';
 import { NotifiersComponent } from '@/pages/notifiers';
 import { ProfilePage } from '@/pages/profile';
 import { StoragesComponent } from '@/pages/storages';
 import { UsersPage } from '@/pages/users';
 import { WorkspaceSettingsComponent } from '@/pages/workspace-settings';
 import { useSessionGuard } from '@/shared/auth';
-import { APP_VERSION, CONTAINER_ARCH } from '@/shared/config';
 import { useLocale } from '@/shared/i18n';
 import { getApplicationPath, parseApplicationPath, useNavigationIntent } from '@/shared/navigation';
 import { LoadFailure } from '@/shared/ui';
@@ -27,6 +37,7 @@ import {
   type MainTab,
   type SidebarTab,
 } from '@/widgets/app-shell';
+import { InstanceBackupStatusWidget } from '@/widgets/instance-backup-status';
 
 export const ApplicationScreen = () => {
   const location = useLocation();
@@ -36,6 +47,8 @@ export const ApplicationScreen = () => {
   const selectedTab = address.section;
   const [isCreateWorkspaceDialogOpen, setShowCreateWorkspaceDialog] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [isBackupSectionFocusPending, setIsBackupSectionFocusPending] = useState(false);
+  const [isAuthenticatorAppSetupRequested, setIsAuthenticatorAppSetupRequested] = useState(false);
 
   const handleCreateWorkspace = () => {
     if (!canCreateWorkspace || !isCurrent()) return;
@@ -73,7 +86,13 @@ export const ApplicationScreen = () => {
     canManageWorkspace,
   } = startup;
 
-  const isNewGitHubVersionAvailable = useIsNewGitHubVersionAvailable();
+  const isRootAdmin = !!user?.isRootAdmin;
+  const backupStatusQuery = useInstanceBackupStatus({ isEnabled: isRootAdmin });
+  const refreshBackupStatus = useRefreshInstanceBackupStatus();
+  const isBackupStatusPending = isRootAdmin && backupStatusQuery.isPending;
+
+  const release = useRelease();
+
   const getTabPath = (section: MainTab) =>
     getApplicationPath({ section, workspaceId: selectedWorkspace?.id });
   const isWorkspaceSection = ['databases', 'storages', 'notifiers', 'settings'].includes(
@@ -95,6 +114,32 @@ export const ApplicationScreen = () => {
     if (isReady && !isReconcilingWorkspace && canonicalPath !== location.pathname)
       void navigate(canonicalPath, { replace: true });
   }, [isReady, isReconcilingWorkspace, canonicalPath, location.pathname, navigate]);
+
+  useEffect(() => {
+    if (!isBackupSectionFocusPending || selectedTab !== 'databasus-settings') return;
+
+    setIsBackupSectionFocusPending(false);
+    focusSettingsHeading(INSTANCE_BACKUPS_HEADING_ID);
+  }, [isBackupSectionFocusPending, selectedTab]);
+
+  const openBackupSection = () => {
+    setIsBackupSectionFocusPending(true);
+    if (selectedTab !== 'databasus-settings')
+      void navigate(getApplicationPath({ section: 'databasus-settings' }));
+  };
+
+  // An administrator who has just required the app and has none is taken to connect one, so their
+  // own next sign-in does not start with the setup.
+  const acceptSettings = (changedSettings: InstanceSettings) => {
+    startup.acceptSettings(changedSettings);
+
+    const isAppRequired =
+      changedSettings.twoFactorRequirement === TwoFactorRequirement.AUTHENTICATOR_APP;
+    if (!isAppRequired || !user || user.authenticatorAppConnectedAt !== null) return;
+
+    setIsAuthenticatorAppSetupRequested(true);
+    void navigate(getApplicationPath({ section: 'profile' }));
+  };
 
   const isUsedMoreThan85Percent =
     diskUsage && diskUsage.usedSpaceBytes / diskUsage.totalSpaceBytes > 0.85;
@@ -166,9 +211,23 @@ export const ApplicationScreen = () => {
     },
   ].map((tab) => ({ ...tab, href: getTabPath(tab.name as MainTab) })) as SidebarTab[];
 
+  if (
+    isRootAdmin &&
+    backupStatusQuery.data &&
+    backupStatusQuery.data.pendingOnboardingSteps.length > 0
+  )
+    return (
+      <MasterKeyOnboardingPage status={backupStatusQuery.data} onCompleted={refreshBackupStatus} />
+    );
+
   return (
-    <>
+    <DesktopContext value={startup.isDesktop ?? false}>
       <AppShell
+        footer={
+          <div className="hidden shrink-0 self-start text-[13px] leading-[1.077] text-content/50 min-[769px]:mt-auto min-[769px]:self-stretch min-[769px]:px-1 md:block">
+            <UpdateCard release={release} installation={globalSettings?.installationType} />
+          </div>
+        }
         workspaceSelector={
           isNavigationReady && (
             <WorkspaceSelectionComponent
@@ -212,7 +271,10 @@ export const ApplicationScreen = () => {
         isSidebarOpen={isSidebarOpen}
         onOpenSidebar={() => setIsSidebarOpen(true)}
       >
-        {isLoading || isReconcilingWorkspace || (isReady && !isNavigationReady) ? (
+        {isLoading ||
+        isReconcilingWorkspace ||
+        isBackupStatusPending ||
+        (isReady && !isNavigationReady) ? (
           <div className="flex flex-1 items-center justify-center">
             <Loader role="status" />
           </div>
@@ -221,9 +283,28 @@ export const ApplicationScreen = () => {
         ) : (
           isNavigationReady && (
             <>
-              {selectedTab === 'profile' && <ProfilePage onUserChanged={startup.acceptUser} />}
+              <InstanceBackupStatusWidget
+                isRootAdmin={isRootAdmin}
+                isBackupSectionOpen={selectedTab === 'databasus-settings'}
+                onOpenBackupSection={openBackupSection}
+              />
+              {selectedTab === 'profile' && (
+                <ProfilePage
+                  isAuthenticatorAppRequired={
+                    globalSettings?.twoFactorRequirement === TwoFactorRequirement.AUTHENTICATOR_APP
+                  }
+                  onUserChanged={startup.acceptUser}
+                  isAuthenticatorAppSetupRequested={isAuthenticatorAppSetupRequested}
+                  onAuthenticatorAppSetupOpened={() => setIsAuthenticatorAppSetupRequested(false)}
+                />
+              )}
               {selectedTab === 'databasus-settings' && isAdmin && (
-                <InstanceSettingsPage onSettingsChanged={startup.acceptSettings} />
+                <InstanceSettingsPage
+                  isRootAdmin={user?.isRootAdmin ?? false}
+                  workspaces={workspaces}
+                  onWorkspaceCreated={startup.addWorkspace}
+                  onSettingsChanged={acceptSettings}
+                />
               )}
               {selectedTab === 'users' && isAdmin && <UsersPage />}
               {['databases', 'storages', 'notifiers', 'settings'].includes(selectedTab) &&
@@ -235,6 +316,15 @@ export const ApplicationScreen = () => {
                         selectedDatabaseId={address.databaseId}
                         selectedTab={address.databaseTab}
                         onNavigate={(selection) => {
+                          // The router renders an address in a transition after the browser takes
+                          // it, so a correction from the page of the previous address arriving in
+                          // between must not replace the newer navigation.
+                          if (
+                            selection.shouldReplace &&
+                            window.location.pathname !== location.pathname
+                          )
+                            return;
+
                           const path = getApplicationPath({
                             section: 'databases',
                             workspaceId: selectedWorkspace.id,
@@ -252,6 +342,7 @@ export const ApplicationScreen = () => {
                     {selectedTab === 'storages' && (
                       <StoragesComponent
                         onUnavailable={startup.reconcileUnavailableWorkspace}
+                        onOpenDatabasusBackups={user?.isRootAdmin ? openBackupSection : undefined}
                         workspace={selectedWorkspace}
                         isCanManageStorages={canManageWorkspace}
                       />
@@ -270,6 +361,8 @@ export const ApplicationScreen = () => {
                         onUnavailable={startup.reconcileUnavailableWorkspace}
                         selectedWorkspace={selectedWorkspace}
                         user={user}
+                        instanceSettings={globalSettings}
+                        onOpenDatabasusBackups={user.isRootAdmin ? openBackupSection : undefined}
                       />
                     )}
                   </Fragment>
@@ -285,30 +378,9 @@ export const ApplicationScreen = () => {
             </>
           )
         )}
-        <div className="pointer-events-none absolute bottom-1 left-2 hidden text-xs text-muted md:block">
-          {`v${APP_VERSION}`}
-          <br />
-          {CONTAINER_ARCH}
-          {isNewGitHubVersionAvailable && (
-            <Tooltip
-              label={t('app.navigation.newVersionAvailable')}
-              events={{ hover: true, focus: true, touch: false }}
-            >
-              <a
-                className="pointer-events-auto ml-1 inline-flex"
-                aria-label={t('app.navigation.newVersionAvailable')}
-                href="https://github.com/databasus/databasus/releases/latest"
-                target="_blank"
-                rel="noreferrer"
-              >
-                <span className="inline-flex h-2 w-2 rounded-full bg-success-fill" />
-              </a>
-            </Tooltip>
-          )}
-        </div>
       </AppShell>
       {isCreateWorkspaceDialogOpen && user && globalSettings && (
-        <CreateWorkspaceDialogComponent
+        <CreateWorkspaceDialog
           user={user}
           globalSettings={globalSettings}
           workspacesCount={workspaces.length}
@@ -319,6 +391,6 @@ export const ApplicationScreen = () => {
           }}
         />
       )}
-    </>
+    </DesktopContext>
   );
 };

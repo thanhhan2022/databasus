@@ -26,17 +26,18 @@ import (
 const LabelK3sFixture = "databasus.k3s-fixture"
 
 const (
-	k3sImage               = "rancher/k3s:v1.36.5-k3s1"
-	k3sVersion             = "v1.36.5+k3s1"
+	k3sImage               = "rancher/k3s:v1.36.6-k3s1"
+	k3sVersion             = "v1.36.6+k3s1"
 	k3sAPIPort             = 6443
 	k3sDataDirectory       = "/var/lib/rancher/k3s"
 	k3sRegistriesFile      = "/etc/databasus-registries.yaml"
 	k3sEntrypointFile      = "/etc/databasus-k3s-entrypoint.sh"
-	k3sStartupLimit        = 3 * time.Minute
+	k3sStartupLimit        = 6 * time.Minute
+	k3sTotalStartLimit     = 10 * time.Minute
 	k3sAddressDialLimit    = 5 * time.Second
 	k3sDiagnosticsLimit    = 8 * 1024
 	k3sPollInterval        = 500 * time.Millisecond
-	k3sTerminateLimit      = 2 * time.Minute
+	k3sTerminateLimit      = 4 * time.Minute
 	k3sServerAuthorityFile = "/var/lib/rancher/k3s/server/tls/server-ca.crt"
 )
 
@@ -91,6 +92,12 @@ type K3sSpec struct {
 	ShouldRunUnprivileged       bool
 	ShouldUseUnreachableAddress bool
 	ExtraImages                 []K3sImage
+	// HostMarkerDirectory is shared by every k3s start of one package run, child processes included.
+	// After one start there exceeds its limit, the others fail at once instead of each waiting out
+	// its own limit on the same overloaded host.
+	HostMarkerDirectory string
+	// StartLimit bounds the whole startup; zero means k3sTotalStartLimit.
+	StartLimit time.Duration
 }
 
 type K3sResources struct {
@@ -111,12 +118,17 @@ type K3s struct {
 	container   testcontainers.Container
 	network     *testcontainers.DockerNetwork
 	logf        func(format string, arguments ...any)
+	hostMarker  k3sHostMarker
 }
 
 // StartK3s starts k3s with the pinned images and the CloudNativePG operator. On any failure it removes
 // what it created and returns the cause with bounded diagnostics.
 func StartK3s(ctx context.Context, spec K3sSpec) (*K3s, error) {
-	fixture := &K3s{ID: spec.ID, logf: spec.Logf}
+	fixture := &K3s{ID: spec.ID, logf: spec.Logf, hostMarker: k3sHostMarker{directory: spec.HostMarkerDirectory}}
+	if err := fixture.hostMarker.getRecordedFailure(); err != nil {
+		return nil, err
+	}
+
 	if fixture.ID == "" {
 		fixture.ID = uuid.NewString()
 	}
@@ -126,7 +138,22 @@ func StartK3s(ctx context.Context, spec K3sSpec) (*K3s, error) {
 	}
 
 	startedAt := time.Now()
-	err := fixture.start(ctx, spec)
+	// Every startup step has its own limit, so on a CPU-starved host the steps add up to a wait of
+	// many minutes before anything fails. One limit for the whole startup reports that host early.
+	startLimit := spec.StartLimit
+	if startLimit == 0 {
+		startLimit = k3sTotalStartLimit
+	}
+
+	startCtx, cancel := context.WithTimeoutCause(ctx, startLimit, ErrK3sStartTimedOut)
+	defer cancel()
+
+	err := fixture.start(startCtx, spec)
+	if err != nil && errors.Is(context.Cause(startCtx), ErrK3sStartTimedOut) {
+		err = fmt.Errorf("%w within %s: %w", ErrK3sStartTimedOut, startLimit, err)
+		err = errors.Join(err, fixture.hostMarker.record(err))
+	}
+
 	if err != nil {
 		diagnostics := fixture.getDiagnostics(context.WithoutCancel(ctx))
 		terminateErr := fixture.Terminate(context.WithoutCancel(ctx))
@@ -147,7 +174,7 @@ func (fixture *K3s) Terminate(ctx context.Context) error {
 
 	var errs []error
 	if fixture.container != nil {
-		errs = append(errs, fixture.container.Terminate(ctx, testcontainers.StopTimeout(0)))
+		errs = append(errs, fixture.container.Terminate(ctx, testcontainers.StopTimeout(30*time.Second)))
 	}
 
 	if fixture.VolumeName != "" && fixture.docker != nil {
@@ -223,6 +250,10 @@ func (fixture *K3s) start(ctx context.Context, spec K3sSpec) error {
 		return err
 	}
 
+	if err := fixture.requireBridgeNetfilter(ctx); err != nil {
+		return err
+	}
+
 	if err := fixture.importImages(ctx, images); err != nil {
 		return err
 	}
@@ -247,7 +278,7 @@ func (fixture *K3s) start(ctx context.Context, spec K3sSpec) error {
 }
 
 func (fixture *K3s) createNetwork(ctx context.Context, labels map[string]string) error {
-	return WithFreeSubnet(func(ipam *dockernetwork.IPAM) error {
+	return WithFreeSubnet(ctx, func(ipam *dockernetwork.IPAM) error {
 		createdNetwork, err := network.New(ctx, network.WithLabels(labels), network.WithIPAM(ipam))
 		if err != nil {
 			return err
@@ -382,6 +413,24 @@ func (fixture *K3s) requireReachableAddress(ctx context.Context) error {
 	}
 
 	return connection.Close()
+}
+
+// Without br_netfilter on the host, a pod's request to a service address on the same node bypasses
+// the service rules, so cluster DNS times out and CloudNativePG never joins its replica. k3s cannot
+// load the module from inside its container.
+func (fixture *K3s) requireBridgeNetfilter(ctx context.Context) error {
+	output, err := fixture.exec(ctx, dockerExec{Command: []string{
+		"sh", "-c", "test -e /proc/sys/net/bridge/bridge-nf-call-iptables && echo present || echo absent",
+	}})
+	if err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(string(output.Stdout)) != "present" {
+		return ErrBridgeNetfilterRequired
+	}
+
+	return nil
 }
 
 func (fixture *K3s) requireVersion(ctx context.Context) error {

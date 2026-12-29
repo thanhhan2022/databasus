@@ -3,6 +3,7 @@ import type { en } from '@/shared/i18n/locales/en';
 export const id: typeof en = {
   language: { nativeName: 'Bahasa Indonesia' },
   common: {
+    dateTimeWithRelativeTime: '{{time}} ({{relativeTime}})',
     calendar: {
       monthLevelControl: 'Pilih bulan',
       yearLevelControl: 'Pilih tahun',
@@ -48,9 +49,22 @@ export const id: typeof en = {
     },
     listSeparator: ', ',
     websiteLink: 'Situs web Databasus',
-    confirmation: { title: 'Konfirmasi' },
+    confirmation: { title: 'Konfirmasi', actionCountdown: '{{action}} ({{seconds}})' },
   },
   app: {
+    update: {
+      or: 'atau',
+      copy: 'Salin {{name}}',
+      prompt: 'Salin perintah AI',
+      copied: 'Disalin',
+      failed: 'Tidak dapat menyalin. Pilih teks dan salin secara manual.',
+      downloading: 'Mengunduh',
+      install: 'Perbarui sekarang',
+      unavailable: 'Unduhan otomatis tidak tersedia.',
+      manual: 'Unduh penginstal secara manual.',
+      openFailed: 'Penginstal tidak dapat dibuka.',
+      reveal: 'Tampilkan di folder',
+    },
     documentTitle: 'Databasus - backup database (PostgreSQL, MySQL, MongoDB)',
     languageControl: { title: 'Bahasa: {{language}}' },
     theme: { title: 'Tema: {{theme}}', light: 'Terang', dark: 'Gelap', system: 'Sistem' },
@@ -66,6 +80,8 @@ export const id: typeof en = {
       docs: 'Dokumentasi',
       documentation: 'Dokumentasi',
       community: 'Komunitas',
+      discord: 'Discord',
+      telegram: 'Telegram',
       newVersionAvailable: 'Versi baru tersedia',
     },
     diskUsage: {
@@ -86,7 +102,6 @@ export const id: typeof en = {
       title: 'Tempel dari clipboard',
       submit: 'Kirim',
       description: 'Akses clipboard otomatis tidak tersedia. Tempel konten di bawah ini.',
-      placeholder: 'Tempel connection string di sini...',
     },
     oauthCallback: {
       failedTitle: 'Autentikasi gagal',
@@ -96,17 +111,25 @@ export const id: typeof en = {
     },
   },
   errors: {
+    storageChanged: 'Pengaturan penyimpanan berubah. Periksa sebelum menguji lagi.',
     cleanupPending:
       'Pembersihan file masih berlangsung. Tunggu sampai selesai, atau hapus penyimpanan terkait satu per satu dan konfirmasikan bahwa file yang tersisa harus dihapus secara manual.',
     alreadyMember: 'Pengguna ini sudah menjadi anggota ruang kerja.',
+    userNotFound: 'Tidak ada akun dengan alamat email ini.',
     cannotChangeOwnRole: 'Kamu tidak bisa mengubah role sendiri di ruang kerja.',
     ownerRequiresTransfer:
       'Pemilik tidak bisa diubah atau dihapus. Alihkan kepemilikan ke anggota lain terlebih dahulu.',
     workspaceNotEmpty:
       'Ruang kerja masih memiliki database. Hapus database terlebih dahulu, lalu hapus ruang kerja.',
     databaseConnectionFailed: 'Tidak dapat terhubung ke database: {{detail}}',
+    slotWalLimitMissing:
+      'Server ini tidak membatasi perubahan yang disimpannya untuk Databasus. Atur batasnya, lalu simpan lagi.',
+    slotWalLimitNotSettable:
+      'Databasus tidak dapat mengatur batas. Jalankan perintah ini sebagai superuser, lalu gunakan Periksa lagi.',
     inUse:
       'Masih digunakan oleh database, backup, atau restore yang sedang berjalan. Coba lagi setelah tidak ada yang menggunakannya.',
+    backupDeletionBlocked:
+      'Backup tidak dapat dihapus. Coba lagi. Jika masalah berlanjut, periksa perlindungan terhadap penghapusan dan izin akses penyimpanan.',
     backupNotCompleted: 'Hanya backup yang sudah selesai yang bisa diverifikasi.',
     alreadyRunning: 'Proses ini sedang berjalan. Tunggu sampai selesai dan coba lagi.',
     noExtendableChain: 'Jalankan backup penuh sebelum memulai backup inkremental.',
@@ -114,6 +137,18 @@ export const id: typeof en = {
     targetTimeUnreachable:
       'Waktu yang diminta tidak dapat dicapai dengan backup dan WAL yang tersedia.',
     notRunning: 'Proses sudah berhenti sehingga tidak ada yang bisa dibatalkan.',
+    databasusBackupInUse:
+      'Ini adalah penyimpanan terakhir tempat Databasus menyimpan backup-nya sendiri, jadi penyimpanan ini tidak bisa dihapus. Minta administrator server menambahkan penyimpanan lain atau mematikan backup Databasus ke penyimpanan ini.',
+    storageUnavailable: 'Penyimpanan tidak dapat menyediakan file ini.',
+    recoveryIncompatible: 'Rilis Databasus ini tidak dapat memulihkan file cadangan Databasus ini.',
+    recoveryNotReady:
+      'Pemulihan ini tidak mengizinkan tindakan tersebut dalam keadaannya sekarang.',
+    identityProofInvalid: 'Kode konfirmasi salah, kedaluwarsa, atau sudah dipakai.',
+    identityProofUnavailable:
+      'Kode konfirmasi tidak dapat dikirim: tidak ada server email atau alamat email yang dapat menerimanya.',
+    archiveTooLarge: 'File melebihi batas unggahan yang dikonfigurasi.',
+    onboardingStepOutOfOrder:
+      'Selesaikan dulu langkah orientasi sebelumnya. Muat ulang halaman untuk melanjutkan.',
     instanceUnhealthy: 'Instance sedang bermasalah.',
     insufficientDiskSpace: 'Ruang disk kosong di server Databasus tidak cukup: {{detail}}',
     unknown: 'Terjadi kesalahan. Coba lagi.',
@@ -122,6 +157,14 @@ export const id: typeof en = {
       'Server tidak dapat menyelesaikan permintaan (HTTP {{status}}). Coba lagi nanti.',
     signInCodeIncorrect: 'Kode salah.',
     pendingSignInNotUsable: 'Proses masuk ini tidak bisa dilanjutkan. Silakan masuk lagi.',
+    pendingSignInNotResendable: 'Langkah masuk ini tidak mengirim kode.',
+    secondFactorInvalid: 'Kode salah atau sudah pernah dipakai.',
+    tooManyWrongCodes:
+      'Terlalu banyak kode salah yang dimasukkan untuk akun ini. Anda bisa mencoba lagi nanti, paling lama dalam satu jam.',
+    authenticatorAppRequired:
+      'Instance ini mewajibkan aplikasi autentikator, jadi sambungannya tidak bisa diputus. Anda bisa menggantinya.',
+    authenticatorSetupNotUsable:
+      'Penyiapan ini sudah kedaluwarsa atau menerima terlalu banyak kode salah. Hubungkan aplikasi lagi dari awal.',
     signInCodeNotSent:
       'Instance tidak dapat mengirim kode masuk. Coba lagi nanti atau hubungi admin.',
     tooManySignInCodes:
@@ -130,6 +173,9 @@ export const id: typeof en = {
       'Kode baru dikirim kurang dari semenit lalu. Tunggu satu menit sebelum meminta kode lagi.',
     rateLimited: 'Terlalu banyak percobaan. Tunggu sebentar dan coba lagi.',
     emailNotConfigured: 'Server email belum dikonfigurasi pada instance ini.',
+    invitationNotFound: 'Undangan tidak ditemukan atau sudah kedaluwarsa.',
+    publicUrlNotConfigured:
+      'Alamat publik instance belum dikonfigurasi. Atur DATABASUS_URL untuk mengirim tautan undangan lewat email.',
     adminEmailMissing: 'Akun kamu tidak memiliki alamat email yang valid untuk menerima email uji.',
     invalidRequest:
       'Server menolak permintaan karena tidak valid. Muat ulang halaman dan coba lagi.',
@@ -140,8 +186,6 @@ export const id: typeof en = {
     humanVerificationFailed: 'Verifikasi manusia gagal. Selesaikan pemeriksaan dan coba lagi.',
     emailNotFound: 'Tidak ada akun dengan alamat email ini. Periksa alamatnya.',
     passwordIncorrect: 'Kata sandi salah.',
-    registrationIncomplete:
-      'Pendaftaran belum selesai. Daftar dengan alamat email ini untuk menerima undangan.',
     passwordNotSet: 'Akun ini belum memiliki kata sandi.',
     passwordNotSetGoogle: 'Akun ini belum memiliki kata sandi. Masuk dengan Google.',
     passwordNotSetGithub: 'Akun ini belum memiliki kata sandi. Masuk dengan GitHub.',
@@ -231,6 +275,7 @@ export const id: typeof en = {
   },
   auditLogs: {
     title: 'Log audit',
+    open: 'Buka',
     columns: { user: 'Pengguna', message: 'Pesan', workspace: 'Ruang kerja', created: 'Dibuat' },
     systemUser: 'Sistem',
     empty: 'Log audit tidak ditemukan.',
@@ -242,12 +287,12 @@ export const id: typeof en = {
     externalRegistrations: {
       title: 'Izinkan pendaftaran eksternal',
       description:
-        'Jika aktif, pengguna baru bisa mendaftar akun di Databasus. Jika nonaktif, pengguna baru hanya bisa mendaftar melalui undangan.',
+        'Nonaktif secara bawaan. Jika aktif, siapa pun bisa membuat akun dari layar masuk.',
     },
     memberInvitations: {
       title: 'Izinkan undangan dari anggota',
       description:
-        'Jika aktif, anggota bisa mengundang pengguna baru ke Databasus. Jika nonaktif, hanya admin yang bisa mengundang pengguna.',
+        'Jika aktif, admin ruang kerja yang bukan admin instance bisa membuat tautan undangan. Jika nonaktif, hanya admin instance yang bisa mengundang orang baru.',
     },
     memberWorkspaceCreation: {
       title: 'Anggota bisa membuat ruang kerja',
@@ -255,11 +300,17 @@ export const id: typeof en = {
         'Jika aktif, anggota (pengguna non-admin) bisa membuat ruang kerja baru. Jika nonaktif, hanya admin yang bisa membuat ruang kerja.',
     },
     twoFactorAuth: {
-      title: 'Aktifkan autentikasi dua faktor saat masuk',
+      title: 'Wajibkan 2FA',
       description:
-        'Jika aktif, masuk dengan kata sandi juga membutuhkan kode enam digit yang dikirim ke alamat email akun. Ini tidak berlaku untuk masuk melalui Google atau GitHub.',
+        'Jika aktif, setiap masuk dengan kata sandi, termasuk oleh admin, juga harus melewati 2FA.',
+      method: 'Faktor kedua',
+      methods: {
+        email: 'Kode lewat email',
+        authenticatorApp: 'Aplikasi autentikator',
+      },
+      authenticatorAppExamples: 'Misalnya Google Authenticator, Microsoft Authenticator, dll.',
       mailServerRequired:
-        'Fitur ini membutuhkan server email. <docsLink>Konfigurasikan SMTP</docsLink> terlebih dahulu.',
+        'Kode lewat email membutuhkan server email. <mailServerLink>Konfigurasikan SMTP</mailServerLink> terlebih dahulu.',
     },
     saving: 'Menyimpan...',
     saveChanges: 'Simpan perubahan',
@@ -285,7 +336,14 @@ export const id: typeof en = {
     },
   },
   databases: {
-    types: { postgresql: 'PostgreSQL', mysql: 'MySQL', mariadb: 'MariaDB', mongodb: 'MongoDB' },
+    types: {
+      postgresql: 'PostgreSQL',
+      mysql: 'MySQL',
+      mariadb: 'MariaDB',
+      mongodb: 'MongoDB',
+      sqlite: 'SQLite',
+      files: 'File',
+    },
     sslModes: {
       disable: 'Nonaktif',
       require: 'Wajib',
@@ -306,6 +364,7 @@ export const id: typeof en = {
     },
     card: {
       storage: 'Penyimpanan: <storageName/>',
+      storageWithOthers: 'Penyimpanan: <storageName/> dan {{count}} lainnya',
       lastBackup: 'Backup terakhir {{relativeTime}}',
       hasBackupError: 'Ada error backup',
     },
@@ -372,6 +431,7 @@ export const id: typeof en = {
       clientKey: 'Kunci klien',
       serverCaCertificate: 'Sertifikat CA server',
       includeSchemas: 'Sertakan schema',
+      includeTables: 'Sertakan tabel',
       excludeTables: 'Kecualikan tabel',
       excludeWholeTables: 'Kecualikan seluruh tabel',
       excludeTableData: 'Kecualikan data tabel',
@@ -393,6 +453,12 @@ export const id: typeof en = {
       connectionStringParsed: 'Connection string berhasil dibaca',
       connectionStringParsedWithoutPassword:
         'Connection string berhasil dibaca. Masukkan kata sandi secara manual.',
+      connectionStringPaste: {
+        title: 'Tempel connection string dari {{provider}}',
+        pasteFromClipboard: 'Tempel dari clipboard',
+        orEnterManually: 'atau isi detailnya secara manual',
+        neonHint: 'Di konsol Neon, klik Connect lalu salin string-nya.',
+      },
       connectionTestFailed: 'Database tidak dapat dijangkau: {{error}}',
       connectionTestPassed: {
         title: 'Uji koneksi berhasil',
@@ -412,6 +478,9 @@ export const id: typeof en = {
       },
       cpuCountTooltip:
         'Jumlah core CPU untuk backup dan restore. Nilai lebih tinggi bisa mempercepat proses, tetapi memakai lebih banyak sumber daya.',
+      includeTablesPlaceholder: 'Semua tabel (default)',
+      includeTablesTooltip:
+        "Hanya tabel dan view ini yang di-backup. Kosongkan untuk mem-backup seluruh database. Nama harus sama persis, termasuk huruf besar dan kecil; pola tidak didukung. Tabel yang tercantum di 'Kecualikan tabel' tidak ikut. Procedure, function, dan event tetap di-backup untuk seluruh database. View hanya bisa dipulihkan jika tabel dasarnya juga ada di daftar. Tempel daftar yang dipisahkan dengan koma atau baris baru.",
       excludeTablesPlaceholder: 'Tanpa pengecualian tabel',
       excludeTablesTooltip:
         'Nama tabel yang dikecualikan dari backup. Tempel daftar yang dipisahkan dengan koma atau baris baru.',
@@ -466,6 +535,83 @@ export const id: typeof en = {
       },
     },
     show: { galeraDisableSkipped: 'Lewati penonaktifan saat restore' },
+    sqlite: {
+      filePath: 'File database',
+      filePathTooltip:
+        'Path absolut file database SQLite di server. User SSH harus bisa membaca file ini, dan dalam mode WAL juga file -wal dan -shm-nya.',
+      hostTooltip:
+        'Server tempat file database berada. Databasus masuk lewat SSH dan menyalin file dengan programnya sendiri, jadi server tidak perlu sqlite3. Server Linux dengan amd64 dan arm64 didukung.',
+    },
+    files: {
+      hostTooltip:
+        'Server yang menyimpan file. Databasus masuk lewat SSH dan membacanya melalui SFTP, jadi server tidak memerlukan program tambahan.',
+      paths: {
+        label: 'Path',
+        tooltip:
+          'Path absolut file dan folder yang akan dicadangkan. Folder dicadangkan beserta seluruh isinya. Anda bisa menempelkan beberapa path, satu per baris.',
+        add: 'Tambah path',
+        remove: 'Hapus path {{number}}',
+        rowLabel: 'Path {{number}}',
+        mustBeAbsolute: 'Path harus absolut dan diawali /',
+      },
+      patterns: {
+        label: 'Kecualikan',
+        placeholder: 'node_modules, *.log, /srv/app/cache',
+        common: {
+          nodeModules: 'Dependensi JavaScript, dipasang ulang oleh npm',
+          git: 'Riwayat repositori Git',
+          log: 'File log',
+          cache: 'Cache aplikasi',
+          tmp: 'File sementara',
+          pycache: 'File Python terkompilasi',
+        },
+        help: {
+          open: 'Cara kerja pola pengecualian',
+          title: 'Pola pengecualian',
+          name: 'Nama tanpa garis miring cocok dengan file atau folder bernama sama di mana saja: node_modules, *.log. Tanda * menggantikan karakter apa pun, tanda ? menggantikan satu karakter.',
+          wholePath: 'Pola yang diawali / cocok dengan satu path lengkap: /srv/app/cache.',
+          anySegments:
+            'Dalam path lengkap, ** cocok dengan sejumlah folder berapa pun: /srv/**/cache.',
+          caseSensitive:
+            'Pola membedakan huruf besar dan kecil. Folder yang dikecualikan dilewati beserta seluruh isinya.',
+        },
+        problems: {
+          tooLong: 'Pola lebih panjang dari 1024 byte',
+          controlCharacter: 'Pola berisi karakter kontrol',
+          reservedCharacter: 'Karakter [ dan \\ tidak didukung dalam pola',
+          relativeWithSlash:
+            'Pola dengan garis miring harus diawali /. Tulis {{name}} untuk mengecualikan nama itu di mana saja, atau path lengkap seperti {{wholePath}}',
+          anySegmentsInName: '** hanya berlaku dalam path lengkap yang diawali /',
+          anySegmentsNotWhole:
+            '** harus mengisi satu bagian path secara utuh, seperti /srv/**/cache',
+        },
+      },
+      scan: {
+        title: 'Penghitungan file',
+        running: 'Menghitung file...',
+        stop: 'Hentikan',
+        scanAgain: 'Hitung ulang',
+        stopped: 'Penghitungan dihentikan, jadi angka ini belum lengkap.',
+        failed: 'Penghitungan gagal',
+        labels: {
+          files: 'File',
+          size: 'Ukuran',
+          reading: 'Membaca',
+        },
+        result: {
+          toBackUp: 'Akan dicadangkan',
+          files: 'File',
+          excluded: 'Dikecualikan',
+          excludedFiles: 'File dikecualikan',
+          excludedFolders: 'Folder dikecualikan',
+          unmatchedPatterns: 'Pola ini tidak cocok dengan apa pun. Periksa apakah ada salah ketik:',
+          unreadableTitle: 'Tidak bisa dibaca: {{count}}',
+          unreadableHint:
+            'Pencadangan akan gagal pada entri ini. Beri pengguna SSH akses baca, atau kecualikan.',
+          excludeUnreadable: 'Kecualikan',
+        },
+      },
+    },
     sshTunnel: {
       authTypes: { password: 'Kata sandi', privateKey: 'Private key' },
       title: 'SSH tunnel',
@@ -496,6 +642,48 @@ export const id: typeof en = {
       addTitle: 'Tambah kanal notifikasi',
       notifyTo: 'Kirim notifikasi ke',
       empty: 'Belum ada kanal notifikasi yang dikonfigurasi',
+    },
+    slotWalLimit: {
+      title: 'Batasi perubahan yang disimpan server untuk Databasus',
+      explanation:
+        'Databasus membaca perubahan database Anda melalui replication slot. Cara kerjanya seperti antrean: PostgreSQL menyimpan setiap perubahan di disk sebagai file WAL sampai Databasus membacanya. Jika Databasus berhenti lama, antrean terus bertambah sampai disk penuh, dan database berhenti.',
+      checking: 'Memeriksa server...',
+      checkFailed:
+        'Databasus tidak dapat memeriksa server. Perbaiki penyebabnya, lalu gunakan Periksa lagi: {{reason}}',
+      limitAlreadySet: 'Server ini sekarang memiliki batas. Gunakan Periksa lagi.',
+      recommendation:
+        'Kami menyarankan batas {{size}}: seperempat ukuran database Anda, minimal 10 GB. Jika lebih banyak menumpuk, PostgreSQL menghapus file tertua alih-alih memenuhi disk. Backup yang membutuhkannya gagal, dan backup berikutnya dimulai dari backup penuh.',
+      replicaWarning:
+        'Batas ini berlaku untuk setiap replication slot di server ini. Replika yang tertinggal lebih dari {{size}} kehilangan koneksinya dan harus dibangun ulang.',
+      replicaAboveLimit:
+        'Sebuah replika di server ini sudah tertinggal lebih dari {{size}}, dan batas ini akan memutusnya. Periksa replika itu dulu.',
+      or: 'atau',
+      platformLabel: 'Di mana PostgreSQL berjalan?',
+      platforms: {
+        singleServer: 'PostgreSQL biasa',
+        cloudProvider: 'Penyedia cloud',
+      },
+      instructions: {
+        runManually:
+          'Jalankan perintah ini secara manual sebagai superuser, lalu gunakan Periksa lagi.',
+        setByDatabasus: 'Databasus akan menjalankan perintah ini di server. Tidak perlu restart.',
+        runAsSuperuser: 'Jalankan perintah ini sebagai superuser, lalu gunakan Periksa lagi.',
+        patroni:
+          'Jalankan ini di node Patroni mana pun, lalu gunakan Periksa lagi. Patroni menerapkan pengaturan ke setiap node, sehingga tetap berlaku setelah switchover.',
+        cloudNativePg:
+          'Tambahkan parameter ke resource Cluster Anda dan terapkan, lalu gunakan Periksa lagi. CloudNativePG menerapkannya ke setiap instance.',
+        cloudProvider:
+          'Atur <code>max_slot_wal_keep_size</code> ke <code>{{value}}</code> di parameter server penyedia Anda, misalnya di parameter group Amazon RDS, lalu gunakan Periksa lagi.',
+      },
+      stillMissing: 'Server masih belum memiliki batas.',
+      setLimit: 'Atur batas {{size}}',
+      checkAgain: 'Periksa lagi',
+      formNotice: 'Server tidak membatasi perubahan yang disimpannya untuk Databasus.',
+      howToSet: 'Cara mengatur batas',
+      settingsNotice:
+        'Backup tetap berjalan, tetapi server ini harus membatasi perubahan yang disimpannya untuk Databasus sebelum database dapat diubah.',
+      viewerHint:
+        'Backup tetap berjalan. Seorang editor harus membatasi perubahan yang disimpan server ini untuk Databasus sebelum database dapat diubah.',
     },
     readOnlyUser: {
       dialogTitle: 'Buat pengguna read-only',
@@ -553,7 +741,7 @@ export const id: typeof en = {
         transferExisting: 'Pindahkan bersama penyimpanan saat ini',
         selectFromTarget: 'Pilih penyimpanan dari ruang kerja tujuan',
         blocked:
-          'Database lain menyimpan backup ke penyimpanan ini sehingga penyimpanan tidak bisa dipindahkan bersama database ini.',
+          'Database lain mem-backup ke salah satu penyimpanan ini, jadi penyimpanan tersebut tidak bisa dipindahkan bersama database ini.',
         canTransfer: 'Penyimpanan bisa dipindahkan',
         selectPlaceholder: 'Pilih penyimpanan',
         createNew: 'Buat penyimpanan baru',
@@ -609,6 +797,69 @@ export const id: typeof en = {
             'Nama database tidak ada dalam connection string. Gunakan dbname=database',
           parseFailed: 'Gagal membaca connection string libpq',
         },
+      },
+    },
+    sqliteConnectionErrors: {
+      connectionFailed: {
+        step: 'Tidak bisa terhubung ke server SSH',
+        hint: 'Periksa host dan port SSH, serta pastikan server menerima koneksi dari Databasus.',
+      },
+      badCredentials: {
+        step: 'Server SSH menolak login',
+        hint: 'Periksa username SSH beserta password atau private key-nya.',
+      },
+      hostPlatformUnsupported: {
+        step: 'Platform server tidak didukung',
+        hint: 'Databasus hanya bisa mem-backup SQLite di server Linux dengan prosesor amd64 atau arm64.',
+      },
+      readerNotStarted: {
+        step: 'Databasus tidak bisa menjalankan pembacanya di server',
+        hint: 'Databasus menaruh program kecil di direktori home user SSH dan menjalankannya dari sana. Pastikan direktori itu bisa ditulisi dan tidak di-mount dengan noexec.',
+      },
+      fileNotFound: {
+        step: 'File database tidak ditemukan',
+        hint: 'Periksa path-nya. Path harus absolut dan menunjuk ke file database itu sendiri.',
+      },
+      fileNotReadable: {
+        step: 'User SSH tidak bisa membaca file database',
+        hint: 'Beri user SSH izin baca untuk file tersebut, atau masuk sebagai user aplikasi pemilik file.',
+      },
+      walShmNotAccessible: {
+        step: 'User SSH tidak bisa membaca file -wal atau -shm',
+        hint: 'Database dalam mode WAL, jadi untuk membacanya juga perlu izin baca file -wal dan -shm-nya. Masuk sebagai user aplikasi, atau pasang bit setgid pada direktori database agar file-file itu mendapat grup direktori tersebut.',
+      },
+      notSqliteDatabase: {
+        step: 'File ini bukan database SQLite',
+        hint: 'Pastikan path menunjuk ke file database SQLite 3, bukan backup, journal, atau file lain.',
+      },
+    },
+    filesConnectionErrors: {
+      connectionFailed: {
+        step: 'Tidak dapat terhubung ke server SSH',
+        hint: 'Periksa host dan port SSH, serta pastikan server menerima koneksi dari Databasus.',
+      },
+      badCredentials: {
+        step: 'Server SSH menolak login',
+        hint: 'Periksa nama pengguna SSH serta kata sandi atau kunci privatnya.',
+      },
+      sftpUnavailable: {
+        step: 'Server tidak menyediakan SFTP',
+        hint: 'Aktifkan subsistem SFTP pada server SSH, misalnya baris Subsystem sftp di sshd_config.',
+      },
+      fileNotFound: {
+        step: 'Sebuah path tidak ditemukan',
+        hint: 'Pastikan setiap path absolut dan ada di server.',
+      },
+      fileNotReadable: {
+        step: 'Pengguna SSH tidak dapat membaca sebuah path',
+        hint: 'Beri pengguna SSH izin baca pada path tersebut, atau masuk sebagai pengguna yang memilikinya.',
+      },
+    },
+    logicalConnectionErrors: {
+      documentdbCollections: {
+        title: 'Gunakan MongoDB untuk database ini',
+        summary:
+          'Database ini memakai DocumentDB, yang menyimpan koleksi MongoDB di dalam PostgreSQL. Backup PostgreSQL tidak bisa memulihkan koleksi tersebut, jadi tambahkan database ini ke Databasus sebagai MongoDB, dengan alamat gateway yang kompatibel dengan MongoDB di depannya.',
       },
     },
     physicalConnectionErrors: {
@@ -679,6 +930,11 @@ export const id: typeof en = {
         title: 'Tablespace khusus tidak didukung',
         summary:
           'Cluster ini memiliki tablespace di luar pg_default / pg_global yang tidak bisa di-stream oleh backup fisik. Hapus tablespace khusus atau ubah database ini ke backup logis.',
+      },
+      physicalReplicationUnsupported: {
+        title: 'Neon hanya mendukung backup logis',
+        summary:
+          'Neon tidak menerima koneksi replikasi fisik, jadi database ini tidak bisa di-backup secara fisik. Tambahkan lagi dengan jenis backup Logis.',
       },
       systemIdentifierMismatch: {
         title: 'Ini adalah cluster yang berbeda',
@@ -751,6 +1007,8 @@ export const id: typeof en = {
         attemptsBeforeDown: 'Jumlah pemeriksaan gagal sebelum database ditandai tidak tersedia',
         attemptRetentionDays: 'Jumlah hari penyimpanan riwayat pemeriksaan ketersediaan',
       },
+      neonConfirmationDescription:
+        'Database ini berjalan di Neon. Neon menidurkan komputasinya saat tidak ada yang terhubung dan tidak menagih komputasi selama tidur. Pemeriksaan setiap menit membuat database tetap aktif, sehingga komputasi ditagih sepanjang hari dan tagihan Neon Anda bisa bertambah.',
     },
   },
   workspaces: {
@@ -771,6 +1029,8 @@ export const id: typeof en = {
       },
     },
     settings: {
+      databasusBackupInUse:
+        'Penyimpanan di workspace ini menerima semua backup Databasus. Minta dulu administrator server mematikan backup Databasus ke penyimpanan tersebut atau menambahkan penyimpanan di luar workspace ini.',
       title: 'Pengaturan ruang kerja',
       readOnly: 'Kamu tidak memiliki izin untuk mengubah pengaturan ini',
       nameRequired: 'Nama ruang kerja wajib diisi',
@@ -809,30 +1069,59 @@ export const id: typeof en = {
         role: 'Role',
         joined: 'Bergabung',
         actions: 'Tindakan',
-        email: 'Alamat email',
-        emailPlaceholder: 'Masukkan alamat email',
+        user: 'Pengguna',
+        userPlaceholder: 'user@company.com',
       },
       add: {
-        button: 'Tambah anggota',
+        button: 'Tambah',
+        mode: 'Cara menambahkan',
+        existingUser: 'Pengguna terdaftar',
+        invite: 'Undang',
         title: 'Tambah anggota',
         submit: 'Tambah anggota',
         emailRequired: 'Email wajib diisi',
-        hint: 'Jika pengguna sudah terdaftar, pengguna akan langsung ditambahkan. Jika belum, undangan akan dikirim.',
+        hint: 'Tambahkan pengguna yang sudah punya akun di instance ini.',
+        inviteInstead: 'Pengguna tidak ditemukan. <inviteLink>Undang lewat tautan</inviteLink>',
         added: 'Anggota berhasil ditambahkan',
       },
-      invited: {
-        title: 'Pengguna diundang',
-        sentTo: 'Undangan dikirim ke {{email}}',
-        description:
-          'Pengguna belum terdaftar di sistem, tetapi sudah diundang ke ruang kerja. Setelah mendaftar dengan email tersebut, pengguna otomatis menjadi anggota ruang kerja.',
-      },
       roleChanged: 'Role anggota berhasil diperbarui',
-      invitedMark: 'Diundang',
       remove: {
         tooltip: 'Hapus anggota',
         title: 'Hapus anggota',
         question: 'Yakin ingin menghapus "{{email}}" dari ruang kerja ini?',
         removed: 'Anggota "{{email}}" berhasil dihapus',
+      },
+      invitations: {
+        mark: 'Undangan',
+        expires: 'Berakhir {{time}}',
+        revoke: {
+          title: 'Cabut undangan',
+          question: 'Cabut undangan untuk "{{name}}"? Tautannya tidak akan berfungsi lagi.',
+          confirm: 'Cabut',
+          tooltip: 'Cabut undangan',
+          revoked: 'Undangan dicabut',
+        },
+        dialog: {
+          hint: 'Buat tautan sekali pakai untuk orang yang belum punya akun.',
+          name: 'Nama sementara',
+          namePlaceholder: 'Budi',
+          nameRequired: 'Masukkan nama',
+          nameHint:
+            'Ditampilkan di daftar anggota sampai orang tersebut mendaftar dengan namanya sendiri.',
+          sendEmail: 'Kirim undangan lewat email',
+          recipient: 'Penerima',
+          emailHint: 'Orang tersebut dapat mendaftar dengan alamat email apa pun.',
+          submit: 'Buat tautan',
+        },
+        created: {
+          title: 'Tautan undangan',
+          shownOnce:
+            'Salin tautan sekarang: tautan hanya ditampilkan sekali. Tautan berlaku untuk satu pendaftaran selama 3 hari.',
+          link: 'Tautan undangan',
+          emailSent: 'Undangan telah dikirim ke {{email}}.',
+          emailFailed: 'Email tidak dapat dikirim. Kirim tautannya sendiri.',
+          copyFailed: 'Tautan tidak dapat disalin. Pilih dan salin secara manual.',
+        },
       },
     },
     transferOwnership: {
@@ -879,6 +1168,8 @@ export const id: typeof en = {
       title: 'Masuk',
       submit: 'Masuk',
       noAccount: 'Belum punya akun? <signUpLink>Daftar</signUpLink>',
+      emailNotFound:
+        'Tidak ada akun dengan alamat email ini. Periksa alamatnya atau <docsLink>cari tahu cara menemukan akun Anda</docsLink>.',
       forgotPassword: 'Lupa kata sandi?',
       setPassword: 'Tetapkan kata sandi',
       passwordRecoveryHint: 'Gunakan pemulihan kata sandi untuk menetapkan kata sandi.',
@@ -894,6 +1185,27 @@ export const id: typeof en = {
       backToSignIn: 'Kembali ke halaman masuk',
       invalidCode: 'Kode harus terdiri dari 6 digit',
       codeResent: 'Kode baru sedang dikirim. Kode sebelumnya sudah tidak berlaku.',
+    },
+    signInAuthenticatorCode: {
+      title: 'Masukkan kode aplikasi',
+      description: 'Buka aplikasi autentikator Anda dan masukkan kode enam digit untuk Databasus.',
+      recoveryDescription:
+        'Masukkan salah satu kode pemulihan yang Anda simpan saat menghubungkan aplikasi.',
+      submit: 'Masuk',
+      backToSignIn: 'Kembali ke halaman masuk',
+    },
+    signInAuthenticatorSetup: {
+      title: 'Hubungkan aplikasi autentikator',
+      description:
+        'Instance ini mewajibkan aplikasi autentikator untuk masuk. Hubungkan aplikasi sekarang untuk melanjutkan.',
+      submit: 'Konfirmasi',
+      backToSignIn: 'Kembali ke halaman masuk',
+    },
+    invitation: {
+      title: 'Bergabung dengan ruang kerja {{workspaceName}}',
+      notFound: 'Undangan tidak ditemukan atau sudah kedaluwarsa',
+      askForNewLink: 'Minta tautan baru kepada orang yang mengundang Anda.',
+      toSignIn: 'Ke halaman masuk',
     },
     signUp: {
       title: 'Daftar',
@@ -931,7 +1243,45 @@ export const id: typeof en = {
       saveChanges: 'Simpan perubahan',
       noChanges: 'Tidak ada perubahan untuk disimpan',
       updated: 'Profil berhasil diperbarui',
-      logout: 'Keluar',
+      signOut: 'Keluar',
+      apiTokens: {
+        createdAt: 'Dibuat pada {{date}}',
+        title: 'Token API',
+        description:
+          'Dengan token, agen AI dapat mengelola Databasus secara langsung atas nama Anda.',
+        create: 'Buat token',
+        empty: 'Anda belum memiliki token.',
+        createTitle: 'Buat token API',
+        created: 'Token API dibuat',
+        save: 'Simpan token sekarang. Token ini tidak akan ditampilkan lagi.',
+        copy: 'Salin token',
+        copied: 'Disalin',
+        copyFailed: 'Token gagal disalin. Salin secara manual.',
+        unknown: 'Pembuatan token belum dapat dikonfirmasi. Periksa daftar sebelum mencoba lagi.',
+        delete: 'Hapus token',
+        deleteTitle: 'Hapus token “{{name}}”?',
+        consequence: 'Permintaan dengan token ini akan gagal.',
+      },
+      devices: {
+        title: 'Perangkat',
+        thisDevice: 'Perangkat ini',
+        signedInAt: 'Masuk pada {{date}}',
+        activeNow: 'Aktif sekarang',
+        activeAgo: 'Aktif {{relativeTime}}',
+        signOutEverywhere: 'Keluar dari semua perangkat',
+        signOutEverywhereTitle: 'Keluar dari semua perangkat?',
+        signOutEverywhereDescription:
+          'Anda perlu masuk lagi di setiap perangkat, termasuk perangkat ini.',
+        kind: {
+          iphone: 'iPhone',
+          ipad: 'iPad',
+          android: 'Android',
+          windows: 'Windows',
+          macos: 'macOS',
+          linux: 'Linux',
+          other: 'Perangkat lain',
+        },
+      },
       changePassword: {
         title: 'Ubah kata sandi',
         newPasswordPlaceholder: 'Masukkan kata sandi baru',
@@ -941,6 +1291,35 @@ export const id: typeof en = {
         changing: 'Mengubah kata sandi...',
         submit: 'Ubah kata sandi',
         signInRequired: 'Kata sandi sudah diubah. Masuk lagi dengan kata sandi baru.',
+      },
+      authenticatorApp: {
+        title: 'Autentikasi dua faktor (2FA)',
+        description:
+          'Jika aplikasi terhubung, masuk dengan kata sandi meminta kode dari aplikasi, bukan kode lewat email.',
+        notConnected: 'Belum ada aplikasi autentikator yang terhubung.',
+        connectedAt: 'Terhubung: {{time}}.',
+        recoveryCodesLeft: 'Kode pemulihan yang belum dipakai: {{count}}.',
+        connect: 'Hubungkan aplikasi',
+        replace: 'Ganti aplikasi',
+        regenerate: 'Buat kode pemulihan baru',
+        disconnect: 'Putuskan aplikasi',
+        requiredByInstance:
+          'Instance ini mewajibkan aplikasi autentikator, jadi Anda bisa mengganti aplikasi, tetapi tidak bisa memutuskannya.',
+        currentCode:
+          'Untuk melanjutkan, masukkan kode terbaru dari aplikasi atau kode pemulihan yang belum dipakai.',
+        connectTitle: 'Hubungkan aplikasi autentikator',
+        replaceTitle: 'Ganti aplikasi autentikator',
+        replaceDescription:
+          'Setelah Anda mengonfirmasi, aplikasi lama dan kode pemulihan lama tidak berlaku lagi.',
+        regenerateTitle: 'Kode pemulihan baru',
+        regenerateDescription: 'Kode pemulihan sebelumnya tidak berlaku lagi.',
+        disconnectTitle: 'Putuskan aplikasi autentikator',
+        disconnectDescription:
+          'Masuk dengan kata sandi tidak akan meminta kode aplikasi lagi, dan kode pemulihan tidak berlaku lagi.',
+        confirm: 'Konfirmasi',
+        done: 'Selesai',
+        connected: 'Aplikasi autentikator terhubung',
+        disconnected: 'Aplikasi autentikator diputuskan',
       },
     },
     list: {
@@ -954,7 +1333,14 @@ export const id: typeof en = {
         systemRole: 'Role sistem',
         isActive: 'Aktif?',
         created: 'Dibuat',
+        authenticatorApp: 'Aplikasi autentikator',
       },
+      authenticatorAppConnected: 'Terhubung',
+      authenticatorAppNotConnected: 'Tidak terhubung',
+      resetAuthenticatorApp: 'Reset aplikasi',
+      resetAuthenticatorAppConfirmation:
+        'Reset aplikasi autentikator milik {{email}}? Kode pemulihannya tidak berlaku lagi. Jika instance mewajibkan aplikasi, pengguna ini menghubungkan aplikasi baru saat masuk berikutnya.',
+      authenticatorAppReset: 'Aplikasi autentikator direset',
       roleLabel: 'Role:',
       activeLabel: 'Aktif:',
       viewAuditLogs: 'Lihat log audit',
@@ -978,6 +1364,8 @@ export const id: typeof en = {
       afterBackup: 'Setelah backup',
       afterBackupHint:
         'Berjalan otomatis setelah setiap backup berhasil. Verifikasi yang masih menunggu di antrean dibatalkan agar antrean tidak terus bertambah saat backup lebih cepat daripada verifikasi.',
+      afterBackupKinds: 'Jenis backup',
+      afterBackupKindsRequired: 'Pilih setidaknya satu jenis backup',
       notifications: 'Notifikasi',
       noNotifications: 'Tidak ada',
     },
@@ -992,10 +1380,18 @@ export const id: typeof en = {
       attempt: 'percobaan {{attempt}}',
       restoreDuration: 'restore {{duration}}',
       durationTooltip: 'Waktu restore + verifikasi yang dilaporkan agen.',
+      walRange: 'Rentang WAL',
+      restoredTo: 'Di-restore ke {{time}}',
+      databaseCount: 'Database: {{count}}',
+      checksums: {
+        verified: 'Checksum data terverifikasi',
+        disabledOnSource: 'Checksum data nonaktif di sumber dan tidak diperiksa',
+      },
       fields: {
         createdAt: 'Dibuat pada',
         trigger: 'Pemicu',
         duration: 'Durasi',
+        restoredCluster: 'Cluster hasil restore',
         actions: 'Tindakan',
       },
       actions: { cancel: 'Batalkan verifikasi', viewDetails: 'Lihat detail' },
@@ -1021,6 +1417,9 @@ export const id: typeof en = {
           schemas: 'Schema',
           tables: 'Tabel',
           pgRestoreExitCode: 'Exit code pg_restore',
+          restoredToAt: 'Di-restore ke',
+          databases: 'Database',
+          checksums: 'Checksum data',
         },
         tableStats: {
           title: 'Jumlah baris per tabel',
@@ -1316,11 +1715,29 @@ export const id: typeof en = {
     storageSwitch: {
       warning:
         'Mengganti penyimpanan langsung menghapus riwayat backup lama dan mengaktifkan penyimpanan baru. File lama dihapus di latar belakang. Penyimpanan yang tidak dapat dijangkau menunda pembersihan. Menghapus penyimpanan lama secara eksplisit menghentikan pembersihan otomatis; file yang tersisa harus dihapus secara manual. Backup fisik baru dimulai dengan backup penuh.',
-      confirm: 'Ganti penyimpanan dan hapus riwayat',
+    },
+    storageRemoval: {
+      backupsDeleted:
+        'Salinan backup di penyimpanan yang dihapus dari daftar akan dihapus. Sinkronisasi belum selesai, sehingga backup yang hanya ada di penyimpanan tersebut akan dihapus seluruhnya. Backup yang akan dihapus: {{count}}.',
+      copiesDeleted:
+        'Salinan backup di penyimpanan yang dihapus dari daftar akan dihapus. Semua backup tetap ada di penyimpanan lainnya.',
+      physicalLosses:
+        'Salinan backup dan WAL di penyimpanan yang dihapus dari daftar akan dihapus. Sinkronisasi belum selesai, sehingga apa pun yang hanya ada di penyimpanan tersebut akan dihapus seluruhnya.',
+      fullBackupsDeleted: 'Backup penuh yang akan dihapus: {{count}}.',
+      incrementalBackupsDeleted: 'Backup inkremental yang akan dihapus: {{count}}.',
+      walSegmentsDeleted: 'Segmen WAL yang akan dihapus: {{count}}.',
+      lostWalPeriods: 'Periode WAL yang hilang, dari yang terbaru:',
+      walPeriod: '{{from}} - {{to}}',
+      confirm: 'Hapus penyimpanan dan simpan',
     },
     encryption: { none: 'Tidak ada', encrypted: 'Aktif' },
     encryptionOptions: { none: 'Tidak ada', encrypted: 'Enkripsi file backup' },
     list: {
+      copies: {
+        stored: 'Tersimpan di {{storage}}',
+        pending: 'Menunggu disalin ke {{storage}}',
+        failing: 'Penyalinan ke {{storage}} gagal dan akan dicoba lagi',
+      },
       totalUsage: 'Total penggunaan: {{size}}',
       title: 'Backup',
       scheduledBackupsDisabled:
@@ -1348,9 +1765,19 @@ export const id: typeof en = {
     config: {
       backupsEnabled: 'Backup aktif',
       storage: 'Penyimpanan',
-      selectStorage: 'Pilih penyimpanan',
       createNewStorage: 'Buat penyimpanan baru',
       addStorageTitle: 'Tambah penyimpanan',
+      storageList: 'Daftar penyimpanan',
+      addStorage: 'Tambah penyimpanan',
+      primaryStorage: 'Utama',
+      moveStorageUp: 'Naikkan {{storage}}',
+      moveStorageDown: 'Turunkan {{storage}}',
+      removeStorage: 'Hapus {{storage}} dari daftar',
+      unknownStorage: 'Penyimpanan tidak dikenal',
+      noStorages: 'Tidak ada penyimpanan',
+      syncSummary: 'Disalin {{stored}} dari {{total}}',
+      syncFailing: 'Salinan gagal: {{count}}',
+      retrySyncStatus: 'Perbarui status',
       storageDescription: 'Penyimpanan adalah tempat menyimpan backup (disk lokal, S3, dll.)',
       encryption: 'Enkripsi',
       notifications: 'Notifikasi',
@@ -1391,6 +1818,9 @@ export const id: typeof en = {
         sizeTooltip:
           'Atas: ukuran file backup terkompresi yang benar-benar disimpan di penyimpanan (lokal, S3, dll.). Bawah (abu-abu): ukuran asli database tanpa kompresi saat backup dibuat. Backup biasanya dikompresi sekitar 5x.',
         databaseSize: '{{size}} (ukuran database)',
+        filesSize: '{{size}} asli',
+        filesSizeTooltip:
+          'Atas: arsip terkompresi yang kami simpan di penyimpanan (lokal, S3, dll.). Bawah (abu-abu): ukuran file sebelum dikompresi. Media dan file yang sudah terkompresi hampir tidak mengecil.',
         deleteConfirmation: 'Yakin ingin menghapus backup ini?',
         actions: {
           restore: 'Restore dari backup',
@@ -1405,6 +1835,10 @@ export const id: typeof en = {
               'Unduh file backup. File bisa di-restore secara manual melalui klien mariadb (dari dump SQL)',
             mongodb:
               'Unduh file backup. File bisa di-restore secara manual melalui mongorestore (dari arsip)',
+            sqlite:
+              'Unduh file database. Untuk me-restore, hentikan aplikasi, lalu ganti file database-nya dengan file yang diunduh',
+            files:
+              'Unduh arsip .tar.gz. Windows 11 dan macOS membukanya dengan alat bawaan; di Linux, ekstrak dengan tar -xzf sebagai root agar pemilik dan izin tetap terjaga',
             other: 'Unduh file backup',
           },
         },
@@ -1493,6 +1927,19 @@ export const id: typeof en = {
           'Menghapus backup penuh ini akan menghapus seluruh rantainya (semua backup inkremental yang bergantung padanya). Tindakan ini tidak bisa dibatalkan. Lanjutkan?',
         deleteIncrementalConfirmation:
           'Menghapus backup inkremental ini akan menghapus semua backup inkremental sesudahnya yang bergantung padanya. Tindakan ini tidak bisa dibatalkan. Lanjutkan?',
+        actions: {
+          verifyRestore:
+            'Verifikasi restore - antrekan agen untuk melakukan restore backup ini ke cluster sementara dan memeriksanya',
+        },
+        verifyRestore: {
+          title: 'Verifikasi restore?',
+          description:
+            'Agen akan melakukan restore backup ini beserta rantainya ke cluster sementara, memeriksa checksum data dan memastikan setiap database bisa dibuka. Proses ini bisa memakan waktu tergantung ukuran backup. <docsLink>Bagaimana cara kerjanya?</docsLink>',
+          walDescription:
+            'Agen akan melakukan restore cluster ke momen terakhir yang bisa di-restore dari rentang WAL ini di cluster sementara, memeriksa checksum data dan memastikan setiap database bisa dibuka. Transaksi terakhir rentang ini tidak termasuk dalam momen tersebut. <docsLink>Bagaimana cara kerjanya?</docsLink>',
+          queue: 'Antrekan verifikasi',
+          queued: 'Verifikasi restore masuk antrean',
+        },
       },
       config: {
         fullBackupCadence: 'Frekuensi backup penuh',
@@ -1693,7 +2140,7 @@ export const id: typeof en = {
             whatHappened:
               'Databasus berhenti menerima perubahan karena alamat mengarah ke klaster PostgreSQL lain. Cadangan yang ada tetap disimpan.',
             whatToDo:
-              'Pulihkan perutean ke klaster asal. Databasus mencoba lagi secara otomatis dan menghapus kesalahan ini setelah aliran terverifikasi berjalan kembali.',
+              'Pulihkan perutean ke klaster asal. Databasus mencoba lagi secara otomatis dan menghapus kesalahan ini setelah aliran terverifikasi berjalan kembali. Klaster dengan versi mayor PostgreSQL lain yang didukung, misalnya yang ditingkatkan dengan pg_upgrade, diambil alih secara otomatis.',
           },
           streamingStopped: {
             title: 'Penyimpanan berhenti',
@@ -1901,6 +2348,12 @@ export const id: typeof en = {
             slotMissing: 'Dapat dijangkau, slot replikasi tidak ada',
           },
         },
+        storageRestorability: {
+          title: 'Sejauh mana setiap penyimpanan dapat memulihkan sendiri',
+          upToBehind: 'Hingga {{moment}}, tertinggal {{duration}}',
+          upTo: 'Hingga {{moment}}',
+          notRestorable: 'Database belum dapat dipulihkan hanya dari penyimpanan ini',
+        },
         durations: {
           seconds: '{{seconds}} dtk',
           minutes: '{{minutes}} mnt',
@@ -1910,7 +2363,341 @@ export const id: typeof en = {
       },
     },
   },
+  instanceBackups: {
+    title: 'Backup Databasus',
+    description:
+      'Menyimpan Databasus itu sendiri: pengguna, pengaturan, koneksi database, dan daftar backup. Jika server ini rusak, Anda dapat memulihkan Databasus dari backup ini di server lain.',
+    retainSeparately:
+      'Untuk memulihkan Databasus, diperlukan file backup Databasus dan kunci master yang mengenkripsinya. Simpan kunci tersebut dan akses ke setidaknya satu penyimpanan tujuan di luar server ini.',
+    health: {
+      notConfigured: 'Belum dikonfigurasi',
+      initializing: 'Menunggu salinan pertama',
+      healthy: 'Terlindungi',
+      partial: 'Terlindungi sebagian',
+      failed: 'Gagal',
+      overdue: 'Terlambat',
+      stopped: 'Dihentikan',
+      resuming: 'Sedang dilanjutkan',
+    },
+    status: {
+      titles: {
+        notConfigured: 'Databasus belum di-backup',
+        initializing: 'Menunggu backup Databasus pertama',
+        healthy: 'Databasus sudah di-backup',
+        partial: 'Beberapa penyimpanan tidak memiliki backup Databasus terbaru',
+        failed: 'Backup Databasus terus gagal',
+        overdue: 'Backup Databasus terlambat',
+        stopped: 'Backup Databasus dihentikan',
+        resuming: 'Backup Databasus sedang dilanjutkan',
+      },
+      lastBackup: 'Backup terakhir <time/>',
+      noSuccessfulBackup: 'Belum ada backup yang berhasil.',
+      storageError: '{{storage}}: {{error}}',
+      refreshFailed: 'Status tidak dapat diperbarui, jadi mungkin sudah tidak terkini: {{reason}}',
+    },
+    incidents: {
+      failed: 'Backup Databasus terus gagal',
+      partial: 'Beberapa tujuan backup Databasus tidak memiliki salinan terbaru',
+      overdue: 'Backup Databasus terlambat',
+      stopped: 'Backup Databasus dihentikan karena tidak ada penyimpanan yang menerimanya',
+      since: 'Sejak {{time}}',
+      mailFailed: 'Email tentang masalah ini tidak dapat dikirim: {{error}}',
+    },
+    setup: {
+      description: 'Pilih penyimpanan untuk mulai mem-backup Databasus.',
+      start: 'Atur backup',
+    },
+    smtp: {
+      missingTitle: 'Server email belum dikonfigurasi',
+      missingDescription:
+        'Email tentang backup Databasus yang gagal atau terlambat membutuhkan server email sistem.',
+      configure: 'Konfigurasikan SMTP',
+      addressMissing:
+        'Akun ini tidak memiliki alamat email yang bisa menerima peringatan. Tambahkan alamat email di profil.',
+    },
+    destinations: {
+      everyStorage: 'Backup ke semua penyimpanan',
+      everyStorageDescription:
+        'Termasuk penyimpanan yang nanti ditambahkan anggota workspace. Ini aman: backup dienkripsi dengan kunci master.',
+      excludedPicker: 'Kecuali penyimpanan ini',
+      excludedPickerPlaceholder: 'Pilih penyimpanan yang dikecualikan',
+      picker: 'Penyimpanan tujuan',
+      pickerPlaceholder: 'Pilih penyimpanan',
+      choice: '{{storage}} ({{workspace}}, {{provider}})',
+      none: 'Tidak ada penyimpanan yang menerima backup Databasus, jadi Databasus tidak di-backup.',
+      unknownStorage: 'Penyimpanan tidak dikenal',
+      storageInWorkspace: '<storage/> <details>(ruang kerja: <workspace/>)</details>',
+      lastSuccess: 'Salinan terakhir yang berhasil: {{time}}',
+      remove: 'Hapus {{storage}}',
+      create: 'Buat penyimpanan',
+      localWarning:
+        'Penyimpanan lokal berada di server yang sama, jadi tidak melindungi jika server ini hilang.',
+    },
+    createDestination: {
+      title: 'Buat penyimpanan tujuan',
+      workspace: 'Ruang kerja untuk penyimpanan baru',
+      newWorkspace: 'Buat ruang kerja baru',
+      createWorkspace: 'Buat ruang kerja',
+      continue: 'Lanjut',
+      storageStep: 'Penyimpanan dibuat di ruang kerja {{workspace}} dan dipilih sebagai tujuan.',
+    },
+    settings: {
+      title: 'Pengaturan',
+      storages: 'Penyimpanan',
+      schedule: 'Jadwal backup',
+      retentionDays: 'Simpan salinan, hari',
+      save: 'Simpan',
+      saved: 'Pengaturan backup Databasus disimpan',
+      firstBackupRequested: 'Pengaturan disimpan. Backup Databasus pertama sudah dimulai.',
+      stopped:
+        'Pengaturan disimpan. Backup Databasus dihentikan karena tidak ada penyimpanan yang menerimanya.',
+    },
+    history: {
+      copies: 'Salinan di penyimpanan',
+      copyWithError: '{{storage}} ({{workspace}}): {{status}} - {{error}}',
+      copyUnavailable:
+        '{{storage}} ({{workspace}}): penyimpanan sudah dihapus, jadi salinan tidak tersedia',
+      title: 'Backup terbaru',
+      start: 'Backup sekarang',
+      started: 'Backup Databasus dimulai',
+      startNeedsDestination: 'Pilih dan simpan tujuan sebelum memulai backup.',
+      empty: 'Belum ada backup Databasus.',
+      copy: '{{storage}} ({{workspace}}): {{status}}',
+      showAll: 'Tampilkan semua',
+      downloadBackup: 'Unduh backup {{time}}',
+      showMore: 'Tampilkan lebih banyak',
+    },
+    backupStatuses: {
+      inProgress: 'Sedang berjalan',
+      completed: 'Berhasil',
+      partial: 'Berhasil sebagian',
+      failed: 'Gagal',
+      interrupted: 'Terhenti',
+    },
+    copyStatuses: {
+      pending: 'menunggu',
+      uploading: 'mengunggah',
+      retrying: 'mencoba lagi',
+      stored: 'tersimpan',
+      failed: 'gagal',
+      interrupted: 'terhenti',
+      deleted: 'dihapus',
+    },
+  },
+  setupChoice: {
+    title: 'Bagaimana ingin memulai?',
+    continueSetup: 'Lanjutkan penyiapan Databasus',
+    recover: 'Pulihkan Databasus dari backup',
+    later: 'Anda juga dapat memulihkan backup nanti di pengaturan Databasus.',
+    fileHint: 'Pilih file .dbbackup dari penyimpanan backup.',
+    combine: 'Cara menggabungkan bagian backup',
+    saveKey:
+      'Kunci master saat ini juga akan diganti. Simpan dahulu jika perlu membuka backup dari instalasi ini.',
+  },
+  instanceRecovery: {
+    open: 'Pulihkan dari backup',
+    form: {
+      title: 'Pulihkan dari file backup Databasus',
+      description: 'Mengganti instalasi ini dengan status yang tersimpan di backup Databasus.',
+      archive: 'File backup Databasus',
+      archivePlaceholder: 'Pilih atau seret file',
+      archiveHint: 'Unduh dari backup terbaru atau ambil dari penyimpanan.',
+      archiveClear: 'Hapus file',
+      archiveMissing: 'Pilih file backup Databasus.',
+      masterKey: 'Kunci master instalasi sumber',
+      masterKeyDescription:
+        'Tempel kunci persis seperti saat disimpan. Kunci instalasi ini hanya membuka backup miliknya sendiri.',
+      masterKeyMissing: 'Masukkan kunci master.',
+      upload: 'Unggah dan periksa',
+      uploading: 'Mengunggah file...',
+      preparing: 'Memeriksa dan menyiapkan backup Databasus...',
+      ready:
+        'Hentikan server Databasus lama sebelum melanjutkan. Jika tidak, kedua server akan menjalankan backup yang sama.',
+      snapshot: 'Snapshot {{time}}, dibuat oleh Databasus {{version}}.',
+      releaseMismatch:
+        'File ini dibuat oleh Databasus {{sourceRelease}}, sedangkan instalasi ini menjalankan {{runningRelease}}. Pulihkan dengan Databasus {{sourceRelease}}.',
+      correctAndRetry:
+        'Instalasi ini tidak diubah. Pilih file lain atau perbaiki kunci, lalu coba lagi.',
+      applying:
+        'Databasus sedang memulihkan backup dan mungkin tidak tersedia sebentar. Halaman ini tidak berarti pemulihan sudah selesai.',
+      signInWithRestored:
+        'Saat halaman masuk muncul, masuk dengan akun dan kata sandi dari backup Databasus.',
+    },
+    apply: {
+      title: 'Ganti instalasi ini',
+      description:
+        'Akun, pengaturan, dan riwayat backup saat ini diganti dengan isi snapshot. Token API pribadi dalam snapshot akan berfungsi kembali, termasuk yang dihapus setelah snapshot dibuat. Sesi saat ini berakhir, lalu masuk kembali dengan akun dari backup Databasus.',
+      confirmReplacement: 'Saya paham bahwa kondisi instalasi ini saat ini akan diganti',
+      submit: 'Ganti instalasi ini',
+    },
+    discardedCleanup:
+      'Penulisan dan penghapusan file yang belum selesai dari instance lama dibuang, bukan diulang: {{count}}. File-file tersebut mungkin perlu dibersihkan secara manual.',
+    restoredSignIn:
+      'Databasus dipulihkan dari backup. Masuk dengan akun dan kata sandi dari backup tersebut.',
+    failures: {
+      archiveInvalid: 'File ini bukan backup Databasus yang valid, atau kunci master tidak cocok.',
+      archiveIncomplete: 'File backup Databasus tidak lengkap.',
+      masterKeyInvalid: 'Kunci master tidak dapat mendekripsi file backup Databasus ini.',
+      releaseMismatch: 'Backup Databasus dibuat oleh rilis Databasus yang lain.',
+      schemaIncompatible:
+        'Gunakan versi build Databasus yang membuat backup ini atau pilih backup lain.',
+      insufficientDiskSpace: 'Kosongkan ruang di server Databasus lalu coba lagi.',
+      importFailed:
+        'Databasus tidak dapat mengimpor backup ini. Unggah kembali atau pilih backup lain.',
+      expired: 'Pemulihan telah kedaluwarsa. Unggah kembali backup.',
+      quiescenceFailed:
+        'Databasus tidak dapat menghentikan semua tugas. Instalasi tetap utuh. Tunggu hingga tugas selesai lalu unggah kembali backup.',
+      interrupted: 'Pemulihan terhenti. Unggah kembali backup.',
+    },
+  },
+  authenticatorApp: {
+    setup: {
+      qrCodeAlt: 'Kode QR untuk dipindai dengan aplikasi autentikator',
+      scan: 'Pindai kode QR dengan aplikasi autentikator, misalnya Google Authenticator, Microsoft Authenticator, atau 1Password. Jika halaman ini dimuat ulang, pindai kode yang terbaru.',
+      secret: 'Atau masukkan kunci ini secara manual di aplikasi',
+      copySecret: 'Salin kunci',
+      secretCopied: 'Kunci disalin',
+      copyFailed: 'Browser tidak mengizinkan penyalinan. Ketik kunci secara manual.',
+    },
+    code: {
+      appCode: 'Kode dari aplikasi',
+      recoveryCode: 'Kode pemulihan',
+      useRecoveryCode: 'Gunakan kode pemulihan',
+      useAppCode: 'Gunakan kode dari aplikasi',
+      invalidAppCode: 'Kode harus terdiri dari 6 digit',
+    },
+    recoveryCodes: {
+      title: 'Simpan kode pemulihan Anda',
+      description:
+        'Setiap kode bisa menggantikan kode aplikasi satu kali, misalnya jika ponsel Anda hilang. Kode hanya ditampilkan sekarang, jadi simpan di tempat yang aman, seperti pengelola kata sandi.',
+      copy: 'Salin kode',
+      copied: 'Kode disalin',
+      copyFailed: 'Browser tidak mengizinkan penyalinan. Unduh kodenya sebagai gantinya.',
+      download: 'Unduh',
+      saved: 'Saya sudah menyimpan kode pemulihan',
+    },
+  },
+  masterKey: {
+    title: 'Kunci master',
+    open: 'Unduh kunci master',
+    description:
+      'Databasus mengenkripsi backup dengan kunci ini. Jika server ini hilang, Anda memerlukan kunci ini untuk mendekripsi backup (termasuk backup Databasus sendiri)',
+    loading: 'Mengambil kunci…',
+    copy: 'Salin',
+    copied: 'Tersalin',
+    copyFailed: 'Browser tidak mengizinkan penyalinan. Unduh kuncinya saja.',
+    download: 'Unduh',
+    downloaded: 'Terunduh',
+    codeRequired:
+      'Instalasi ini mewajibkan autentikasi dua faktor saat masuk, jadi konfirmasi akses ke kunci dengan kode yang dikirim ke email Anda.',
+    codeFailed: 'Jika kode tetap tidak masuk, salin kunci dari server secara manual.',
+    appCodeRequired:
+      'Instalasi ini mewajibkan autentikasi dua faktor saat masuk, jadi konfirmasi akses dengan kode dari aplikasi autentikator atau kode pemulihan yang belum dipakai.',
+    proof: {
+      sendCode: 'Kirim kode konfirmasi ke email saya',
+      resendCode: 'Kirim kode baru',
+      code: 'Kode konfirmasi',
+      confirm: 'Lanjutkan',
+      wrongCode: 'Kode salah atau sudah kedaluwarsa. Kirim kode baru.',
+    },
+    host: {
+      toggle: 'Salin kunci langsung dari server',
+      location:
+        'Anda juga bisa menyalin file kunci langsung dari server: yaitu <code>databasus-data/secret.key</code> di folder tempat Anda memasang Databasus.',
+    },
+    onboarding: {
+      title: 'Simpan kunci master',
+      close: 'Sudah saya simpan di tempat aman',
+      closeIn: 'Sudah saya simpan di tempat aman ({{seconds}})',
+      stepOf: 'Langkah {{step}} dari {{total}}',
+      next: 'Berikutnya',
+      nextIn: 'Berikutnya ({{seconds}})',
+      open: 'Buka Databasus',
+      openIn: 'Buka Databasus ({{seconds}})',
+      stagesLabel: 'Alur pemulihan',
+      language: {
+        title: 'Pilih bahasa antarmuka',
+        label: 'Bahasa antarmuka',
+      },
+      legend: {
+        databaseBackups: 'Backup database',
+        databasusBackups: 'Backup Databasus',
+      },
+      scene: {
+        storages: 'S3 / FTP / penyimpanan lain',
+        server: 'Server',
+        newServer: 'Server baru',
+        masterKey: 'Kunci master Anda',
+        serverLost: 'Hilang',
+        serverRestored: 'Dipulihkan',
+        databaseRunning: 'Berjalan',
+        databaseRestored: 'Dipulihkan',
+        cloudLost: 'Tidak tersedia',
+        cloud: 'Cloud #{{number}}',
+        regions: { america: 'Amerika', europe: 'Eropa' },
+        providerExample: 'misalnya {{provider}}',
+      },
+      serverLoss: {
+        title: 'Databasus mem-backup dirinya sendiri, jadi Anda bisa memulihkannya di server lain',
+        stages: {
+          backups: 'Databasus mem-backup database dan dirinya sendiri ke penyimpanan',
+          serverLost: 'Server Databasus mati, database tetap berjalan',
+          newServer: 'Anda menjalankan server baru',
+          restore: 'Databasus memulihkan dirinya dari backup-nya dengan kunci master Anda',
+          backupsContinue: 'Backup database berlanjut',
+        },
+      },
+      cloudLoss: {
+        title:
+          'Anda bisa mem-backup ke 2 penyimpanan atau lebih sekaligus, agar tidak bergantung pada satu cloud atau region saja',
+        stages: {
+          backups: 'Databasus mem-backup ke kedua cloud',
+          cloudLost: 'Cloud #{{number}} mati bersama servernya',
+          newServer: 'Anda menjalankan server baru di cloud #{{number}}',
+          databasusRestore: 'Databasus memulihkan dirinya dari backup-nya dengan kunci master Anda',
+          databaseRestore: 'Databasus memulihkan database',
+        },
+      },
+    },
+  },
+  instanceBackupNotices: {
+    label: 'Pemberitahuan backup Databasus',
+    resuming:
+      'Databasus melanjutkan backup-nya. Databasus belum punya perlindungan sampai salinan baru selesai.',
+    setup: 'Databasus belum mem-backup dirinya sendiri',
+    setupDescription:
+      'Pilih penyimpanan untuk backup Databasus agar Anda bisa memulihkannya jika server ini hilang',
+    configure: 'Konfigurasikan',
+    open: 'Buka backup Databasus',
+    stale: 'Status tidak dapat diperbarui.',
+  },
   storages: {
+    refreshingSettings: 'Memuat ulang pengaturan penyimpanan…',
+    multipart: {
+      details: 'Detail teknis',
+      initiate:
+        'Unggahan kedua gagal dimulai. Minta administrator memeriksa apakah bucket mengizinkan unggahan multibagian.',
+      part: 'Sebagian file kedua gagal diunggah. Periksa koneksi dan izin unggahan multibagian.',
+      complete:
+        'Unggahan kedua gagal diselesaikan. Minta administrator memeriksa apakah bucket mengizinkan unggahan multibagian.',
+      read: 'File uji kedua gagal diverifikasi. Minta administrator memeriksa izin baca dan apakah file berubah.',
+    },
+    lock: {
+      label: 'Kunci backup',
+      days: 'hari',
+      hint: 'Isi jumlah hari hanya jika bucket tidak memiliki masa perlindungan bawaan. Kosongkan untuk mengikuti aturan bucket tanpa memeriksa durasi minimum.',
+      invalid: 'Masukkan jumlah hari berupa bilangan bulat positif.',
+      tooLong: 'Durasi terlalu lama. Kurangi jumlah hari.',
+      warning:
+        'Bahkan administrator tidak dapat menghapus file lebih awal. Mengosongkan kolom atau membatalkan perubahan tidak mencabut perlindungan yang ada.',
+      minimum: 'Perlindungan minimum dari penghapusan dalam hari: {{days}}',
+      rules: 'Perlindungan mengikuti aturan bucket',
+      failed:
+        'Tidak dapat memverifikasi durasi perlindungan (hari: {{days}}). Minta administrator memeriksa durasi bawaan dan izin.',
+      clearing:
+        'Mengosongkan kolom menghentikan pemeriksaan. Pastikan dahulu aturan bucket memberi perlindungan yang cukup.',
+      requirements: 'Persyaratan S3',
+    },
     usageUnavailable: 'Penggunaan ruang cadangan tidak dapat diperbarui.',
     cleanup: {
       title: 'Pembersihan masih berlangsung',
@@ -1965,10 +2752,11 @@ export const id: typeof en = {
       removeConfirmation:
         'Yakin ingin menghapus penyimpanan ini? Tindakan ini tidak bisa dibatalkan.',
       removeBlockedByBackups:
-        'Konfigurasi backup menggunakan penyimpanan ini atau masih ada backup di dalamnya. Arahkan konfigurasi backup tersebut ke penyimpanan lain dan hapus backup di penyimpanan ini terlebih dahulu.',
+        'Sebuah database di-backup ke penyimpanan ini atau masih menyimpan backup di dalamnya. Hapus dulu penyimpanan ini dari pengaturan backup database tersebut.',
+      openDatabasusBackups: 'Buka backup Databasus',
     },
     actions: { testConnection: 'Uji koneksi' },
-    connectionTestFailed: 'Penyimpanan tidak dapat dijangkau: {{error}}',
+    connectionTestFailed: 'Pengujian penyimpanan gagal: {{error}}',
     connectionTestSucceeded: {
       title: 'Uji koneksi berhasil!',
       description: 'Koneksi penyimpanan berhasil diuji',
@@ -2000,6 +2788,7 @@ export const id: typeof en = {
       secretKey: 'Secret key',
       endpoint: 'Endpoint',
       folderPrefix: 'Prefix folder',
+      subPath: 'Sub-path',
       prefix: 'Prefix',
       blobPrefix: 'Prefix blob',
       virtualHost: 'Virtual host',
@@ -2019,11 +2808,39 @@ export const id: typeof en = {
       passwordPlaceholder: 'kata sandi',
       remotePathTooltip: 'Path direktori remote untuk menyimpan backup (opsional)',
       local: {
-        diskSpaceWarning:
-          'Hati-hati: penyimpanan lokal bisa kehabisan memori ROM. Sebaiknya gunakan S3 atau penyimpanan tanpa batas kapasitas',
+        sameMachineWarning:
+          'Backup disimpan di mesin Databasus dan hilang jika mesin itu rusak. Kami menyarankan penyimpanan cloud seperti S3',
+        subPathTooltip:
+          "Folder opsional di dalam folder data untuk backup penyimpanan ini (misalnya 'nfs/team-a'). Tidak bisa diubah setelah dibuat (jika diubah, backup akan hilang).",
+        folderHint: 'Backup disimpan di <folder/>',
+        mountHint:
+          'Agar backup berada di disk lain, mount disk itu ke folder ini. Jika tidak, backup tetap berada di disk Databasus.',
       },
       s3: {
         cloudflareR2Guide: 'Bagaimana cara menggunakan Cloudflare R2?',
+        neonPaste: {
+          title: 'Tempel kredensial dari {{service}}',
+          hint: 'Di Neon Console, klik Connect, pilih Storage, lalu salin blok .env. Buat kredensial terlebih dahulu agar blok berisi kuncinya.',
+          pasteFromClipboard: 'Tempel dari clipboard',
+          orEnterManually: 'atau isi detailnya secara manual',
+          clipboardEmpty: 'Clipboard kosong',
+          clipboardReadFailed: 'Gagal membaca clipboard. Periksa izin browser.',
+          parsed: 'Kolom diisi dari kredensial Neon',
+          parsedWithoutKeys:
+            'Kolom sudah diisi, tetapi blok tidak berisi kunci. Buat kredensial di Neon Console lalu tempel blok lagi.',
+          notNeonCredentials: 'Teks ini bukan blok kredensial Neon Object Storage',
+          guide: 'Bagaimana cara menggunakan Neon Object Storage?',
+        },
+        invalidHost: 'Masukkan alamat server S3.',
+        invalidScheme: 'Awali alamat dengan http:// atau https://.',
+        removeCredentials: 'Hapus @ beserta nama pengguna atau kata sandi di depannya.',
+        removeSuffix: 'Hapus tanda ? atau # dan semua karakter setelahnya.',
+        invalidPath:
+          'Pisahkan bagian jalur dengan satu garis miring dan gunakan paling banyak satu di akhir. Gunakan hanya huruf A-Z dan a-z, angka, serta karakter -._~. Tiap bagian tidak boleh hanya berupa satu atau dua titik.',
+        disableVirtualHosting:
+          'Di “Pengaturan lanjutan”, hapus centang “Gunakan gaya virtual-hosted”.',
+        invalidRegion:
+          'Masukkan wilayah AWS seperti us-east-1 atau kosongkan kolom ini untuk deteksi otomatis.',
         endpointTooltip:
           'URL endpoint khusus yang kompatibel dengan S3 (opsional, kosongkan untuk AWS S3)',
         prefixTooltip:

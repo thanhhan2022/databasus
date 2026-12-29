@@ -7,9 +7,11 @@ package apptest
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -17,11 +19,14 @@ import (
 	"gorm.io/gorm"
 
 	"databasus-backend/internal/app"
+	"databasus-backend/internal/engines/clienttools"
 	"databasus-backend/internal/lib/background"
 	"databasus-backend/internal/lib/clock"
 	"databasus-backend/internal/lib/config"
 	"databasus-backend/internal/lib/database"
 	"databasus-backend/internal/lib/logging"
+	"databasus-backend/internal/lib/mailer"
+	"databasus-backend/internal/lib/privatefiles"
 	"databasus-backend/internal/lib/testdb"
 	"databasus-backend/internal/lib/testwait"
 )
@@ -38,6 +43,7 @@ type App struct {
 	GitHub *FakeGitHub
 	Google *FakeGoogle
 
+	storageWrites             *storageWriteObserver
 	dataFolder                string
 	tempFolder                string
 	databaseDsn               string
@@ -48,6 +54,8 @@ type App struct {
 	cancelPhysicalLoops       context.CancelFunc
 	physicalRunner            *background.Runner
 	physicalBackupStopTimeout time.Duration
+	recoveryStateDirectory    string
+	isRegistrationKeptClosed  bool
 }
 
 // backupRunsWaitTimeout bounds the wait for the backup runs a test leaves behind; a run whose context
@@ -58,20 +66,30 @@ func New(tb testing.TB, options ...Option) *App {
 	tb.Helper()
 
 	applied := settings{
-		isTelemetryEnabled:           false,
-		isPhysicalBackupLoopsEnabled: false,
-		physicalBackupStopTimeout:    2 * time.Minute,
-		isMailServerMissing:          false,
-		isTurnstileEnabled:           false,
-		isGitHubEnabled:              false,
-		isGoogleEnabled:              false,
-		publicURL:                    "",
-		clientToolsDir:               "",
-		agentBinariesDir:             "",
-		logSink:                      nil,
-		walStreamTimings:             nil,
-		storageFileTimings:           nil,
-		notificationDeliveryTimeout:  0,
+		readDelay:                         nil,
+		s3MaxPartsPerObject:               0,
+		isTelemetryEnabled:                false,
+		isPhysicalBackupLoopsEnabled:      false,
+		physicalBackupStopTimeout:         2 * time.Minute,
+		isMailServerMissing:               false,
+		instanceMailServer:                nil,
+		isTurnstileEnabled:                false,
+		isGitHubEnabled:                   false,
+		isGoogleEnabled:                   false,
+		isRecoveryPublished:               false,
+		isEveryStorageDatabasusBackupKept: false,
+		isRegistrationKeptClosed:          false,
+		publicURL:                         "",
+		clientToolsDir:                    "",
+		agentBinariesDir:                  "",
+		sqliteReaderBuildsDir:             "",
+		storageWrites:                     nil, logSink: nil,
+		walStreamTimings:            nil,
+		storageWriteIncidentTimings: nil,
+		storageFileTimings:          nil,
+		inspectDisk:                 nil,
+		notificationDeliveryTimeout: 0,
+		fileScanTimeLimit:           0,
 		// A test never reaches the real Slack or Telegram: an unset address points at a host that
 		// does not resolve.
 		notifierEndpoints: NotifierEndpoints{
@@ -85,6 +103,12 @@ func New(tb testing.TB, options ...Option) *App {
 
 	databaseDsn := testdb.Open(tb)
 
+	// The harness prepares the instance before any account exists, so it cannot use the root-admin
+	// settings API that a test would.
+	if !applied.isEveryStorageDatabasusBackupKept {
+		executeOnDatabase(tb, databaseDsn, "UPDATE instancebackups_configs SET should_back_up_every_storage = FALSE")
+	}
+
 	manualClock := clock.NewManual(time.Now())
 	var appClock clock.Source = manualClock
 	if applied.isPhysicalBackupLoopsEnabled || applied.agentBinariesDir != "" {
@@ -93,7 +117,24 @@ func New(tb testing.TB, options ...Option) *App {
 	}
 
 	appConfig := newConfig(tb, databaseDsn)
+	if applied.installationType != "" {
+		appConfig.InstallationType = applied.installationType
+	}
+
+	if err := os.MkdirAll(appConfig.DataDirectory, 0o700); err != nil {
+		tb.Fatalf("create instance data directory: %v", err)
+	}
+	if err := privatefiles.EnsureDirectory(appConfig.RecoveryStateDirectory); err != nil {
+		tb.Fatalf("prepare recovery journal directory: %v", err)
+	}
+
+	if applied.isRecoveryPublished {
+		markByCompletedRecovery(tb, databaseDsn, appConfig.RecoveryStateDirectory)
+	}
 	appConfig.DatabasusURL = applied.publicURL
+	if applied.recoveryMaxArchiveBytes > 0 {
+		appConfig.RecoveryMaxArchiveBytes = applied.recoveryMaxArchiveBytes
+	}
 	appConfig.IsDisableAnonymousTelemetry = !applied.isTelemetryEnabled
 	if applied.telemetryIdentityPath != "" {
 		appConfig.TelemetryInstancePath = applied.telemetryIdentityPath
@@ -127,8 +168,15 @@ func New(tb testing.TB, options ...Option) *App {
 		}
 	})
 
-	if applied.logSink != nil {
-		environment.Logging = logging.NewWithSinks(configuredLogging.GetLogger().Handler(), applied.logSink)
+	if applied.logSink != nil || applied.storageWrites != nil {
+		sinks := []slog.Handler{configuredLogging.GetLogger().Handler()}
+		if applied.logSink != nil {
+			sinks = append(sinks, applied.logSink)
+		}
+		if applied.storageWrites != nil {
+			sinks = append(sinks, applied.storageWrites)
+		}
+		environment.Logging = logging.NewWithSinks(sinks...)
 	}
 
 	if applied.isTurnstileEnabled {
@@ -154,10 +202,22 @@ func New(tb testing.TB, options ...Option) *App {
 
 	if applied.clientToolsDir != "" {
 		environment.ClientToolsDir = applied.clientToolsDir
+	} else if environment.ClientToolsDir == "" {
+		// On Windows, apptest sets DesktopProfile so NewEnvironment looks beside the go test
+		// binary. Fall back to the repository's client tool bundles when no override is passed.
+		if workingDir, err := os.Getwd(); err == nil {
+			if root, err := clienttools.FindBundleRoot(workingDir); err == nil {
+				environment.ClientToolsDir = root
+			}
+		}
 	}
 
 	if applied.agentBinariesDir != "" {
 		environment.AgentBinariesDir = applied.agentBinariesDir
+	}
+
+	if applied.sqliteReaderBuildsDir != "" {
+		environment.SqliteReaderBuildsDir = applied.sqliteReaderBuildsDir
 	}
 
 	if applied.telemetryReceiverURL != "" {
@@ -166,21 +226,44 @@ func New(tb testing.TB, options ...Option) *App {
 	environment.ExternalEndpoints.SlackPostMessageURL = applied.notifierEndpoints.SlackPostMessageURL
 	environment.ExternalEndpoints.TelegramBotAPIURL = applied.notifierEndpoints.TelegramBotAPIURL
 
+	if applied.fileScanTimeLimit > 0 {
+		environment.FileScanTimeLimit = applied.fileScanTimeLimit
+	}
+
 	if applied.notificationDeliveryTimeout > 0 {
 		environment.NotificationDeliveryTimeout = applied.notificationDeliveryTimeout
 	}
 
+	if applied.readDelay != nil {
+		environment.WrapBackupStorage = applied.readDelay.Wrap
+	}
 	environment.StorageFileTimings = getTestFileTimings()
+	environment.S3MaxPartsPerObject = applied.s3MaxPartsPerObject
 	if applied.storageFileTimings != nil {
 		environment.StorageFileTimings = *applied.storageFileTimings
+	}
+
+	if applied.inspectDisk != nil {
+		environment.InspectDisk = applied.inspectDisk
 	}
 
 	if applied.walStreamTimings != nil {
 		environment.WalStreamTimings = *applied.walStreamTimings
 	}
 
+	if applied.storageWriteIncidentTimings != nil {
+		environment.StorageWriteIncidentTimings = *applied.storageWriteIncidentTimings
+	}
+
 	mailRecorder := newMailRecorder(!applied.isMailServerMissing)
 	environment.Mailer = mailRecorder
+
+	if applied.instanceMailServer != nil {
+		environment.Mailer = mailer.NewInstanceSender(mailer.Deps{
+			Settings: *applied.instanceMailServer,
+			Logger:   environment.Logging.GetLogger(),
+		})
+	}
 
 	createdApp, err := app.New(tb.Context(), environment)
 	if err != nil {
@@ -201,12 +284,12 @@ func New(tb testing.TB, options ...Option) *App {
 	tb.Cleanup(server.Close)
 
 	testApp := &App{
-		URL:                       server.URL,
-		Clock:                     manualClock,
-		Mail:                      mailRecorder,
-		GitHub:                    fakeGitHub,
-		Google:                    fakeGoogle,
-		dataFolder:                appConfig.DataFolder,
+		URL:           server.URL,
+		Clock:         manualClock,
+		Mail:          mailRecorder,
+		GitHub:        fakeGitHub,
+		Google:        fakeGoogle,
+		storageWrites: applied.storageWrites, dataFolder: appConfig.DataFolder,
 		tempFolder:                appConfig.TempFolder,
 		databaseDsn:               databaseDsn,
 		secretKeyPath:             appConfig.SecretKeyPath,
@@ -216,6 +299,8 @@ func New(tb testing.TB, options ...Option) *App {
 		cancelPhysicalLoops:       nil,
 		physicalRunner:            nil,
 		physicalBackupStopTimeout: applied.physicalBackupStopTimeout,
+		recoveryStateDirectory:    appConfig.RecoveryStateDirectory,
+		isRegistrationKeptClosed:  applied.isRegistrationKeptClosed,
 	}
 	if applied.isPhysicalBackupLoopsEnabled {
 		testApp.startPhysicalLoops(tb)
@@ -230,7 +315,44 @@ func New(tb testing.TB, options ...Option) *App {
 func (a *App) ExecuteSQL(tb testing.TB, statement string, values ...any) {
 	tb.Helper()
 
+	executeOnDatabase(tb, a.databaseDsn, statement, values...)
+}
+
+func (a *App) RunOnDatabase(tb testing.TB, work func(ctx context.Context, db *gorm.DB) error) {
+	tb.Helper()
+
 	db, err := database.Open(tb.Context(), a.databaseDsn)
+	if err != nil {
+		tb.Fatalf("open the database of the test application: %v", err)
+	}
+
+	defer closeConnections(db)
+
+	err = work(tb.Context(), db)
+	if err != nil {
+		tb.Fatalf("run on the database of the test application: %v", err)
+	}
+}
+
+// ExecuteRefusedSQL runs a statement the schema is expected to refuse and returns the refusal, so a
+// test can pin a constraint the application never violates.
+func (a *App) ExecuteRefusedSQL(tb testing.TB, statement string, values ...any) error {
+	tb.Helper()
+
+	db, err := database.Open(tb.Context(), a.databaseDsn)
+	if err != nil {
+		tb.Fatalf("open the database of the test application: %v", err)
+	}
+
+	defer closeConnections(db)
+
+	return db.WithContext(tb.Context()).Exec(statement, values...).Error
+}
+
+func executeOnDatabase(tb testing.TB, databaseDsn, statement string, values ...any) {
+	tb.Helper()
+
+	db, err := database.Open(tb.Context(), databaseDsn)
 	if err != nil {
 		tb.Fatalf("open the database of the test application: %v", err)
 	}
@@ -333,6 +455,9 @@ func (a *App) RestartModules(tb testing.TB) {
 	if err := a.app.WaitForBackupRuns(waitCtx); err != nil {
 		tb.Fatalf("wait for the backup runs of the test application: %v", err)
 	}
+	if err := a.app.WaitForFileScans(waitCtx); err != nil {
+		tb.Fatalf("wait for the file scans of the test application: %v", err)
+	}
 	if err := a.app.WaitForNotificationDeliveries(waitCtx); err != nil {
 		tb.Fatalf("wait for notification deliveries before restarting modules: %v", err)
 	}
@@ -399,6 +524,10 @@ func (a *App) Stop(tb testing.TB) {
 		tb.Errorf("wait for the backup runs of the test application: %v", err)
 	}
 
+	if err := a.app.WaitForFileScans(waitCtx); err != nil {
+		tb.Errorf("wait for the file scans of the test application: %v", err)
+	}
+
 	if err := a.app.WaitForNotificationDeliveries(waitCtx); err != nil {
 		tb.Errorf("wait for notification deliveries of the test application: %v", err)
 	}
@@ -442,6 +571,9 @@ func newConfig(tb testing.TB, databaseDsn string) config.Config {
 	}
 
 	loadedConfig.DatabaseDsn = databaseDsn
+	if runtime.GOOS == "windows" {
+		loadedConfig.DesktopProfile = tb.TempDir()
+	}
 
 	// Settings of the developer's environment must not reach a test: each fake is turned on by an
 	// option of New.

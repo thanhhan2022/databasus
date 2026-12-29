@@ -43,7 +43,6 @@ export const metadata: Metadata = {
 
 export default function SecurityPage() {
   const encryptionPipeline = `PostgreSQL pg_dump → Compression → Encryption → Cloud Storage`;
-  const disableTwoFactorCommand = `docker exec -it databasus ./main --disable-2fa`;
 
   return (
     <>
@@ -279,56 +278,7 @@ export default function SecurityPage() {
               </h2>
 
               <p>
-                Só a senha já abre todas as credenciais de bases de dados, as
-                chaves de armazenamento e os backups que a instância guarda, por
-                isso um administrador pode exigir um segundo fator no login por
-                senha. Com a opção ligada, a senha correta envia um código de
-                seis dígitos para o e-mail da conta e o login termina apenas
-                quando esse código é informado. O código para de funcionar dez
-                minutos depois do envio ou após cinco tentativas erradas, e
-                pedir outro cancela o anterior. Ligar a opção protege o próximo
-                login e mantém funcionando as sessões já abertas.
-              </p>
-
-              <p>
-                A configuração vale para o login por senha. Entrar pelo Google
-                ou pelo GitHub continua entregando um token direto, porque esses
-                provedores fazem as próprias verificações de vários fatores: uma
-                instância que queira o segundo fator para todo mundo
-                simplesmente não os configura.
-              </p>
-
-              <p>
-                Ela só pode ser ligada quando a instância tem servidor de e-mail
-                e todo administrador ativo tem um endereço de verdade, para que
-                ninguém ligue a opção e tranque a instância. Se o e-mail parar
-                de ser entregue depois, ninguém entra com senha, e isso é
-                proposital: um servidor de e-mail quebrado não pode rebaixar o
-                login para um fator em silêncio. Um operador com acesso ao
-                servidor desliga a opção de novo:
-              </p>
-
-              <div className="relative my-6">
-                <pre className="overflow-x-auto rounded-lg bg-gray-900 p-4 text-sm text-gray-100">
-                  <code>{disableTwoFactorCommand}</code>
-                </pre>
-                <div className="absolute right-2 top-2">
-                  <CopyButton text={disableTwoFactorCommand} />
-                </div>
-              </div>
-
-              <p>
-                O comando informa o que mudou e registra isso no log de
-                auditoria, então uma instância que parou de pedir códigos
-                explica o motivo. Ele está documentado ao lado da recuperação de
-                senha na{" "}
-                <a
-                  href="/pt/password#disable-two-factor"
-                  className="text-blue-400 hover:text-blue-600"
-                >
-                  página de senha
-                </a>
-                .
+                Um administrador pode exigir autenticação de dois fatores no login por senha: um código enviado por e-mail ou um código de um aplicativo autenticador (TOTP). Se o segundo fator ficar inacessível, por exemplo porque o servidor de e-mail parou de funcionar ou um celular foi perdido, o console do servidor desativa a exigência ou redefine o aplicativo de uma conta, como descreve a <a href="/pt/password#disable-two-factor" className="text-blue-400 hover:text-blue-600">página de senha</a>.
               </p>
 
               <h2 id="security-and-reliability-engineering">
@@ -356,13 +306,6 @@ export default function SecurityPage() {
                 bloqueiam a publicação. Alertas <strong>HIGH</strong> geram avisos.
               </p>
 
-              <p>
-                O Codex Security da OpenAI também realiza auditorias periódicas mais
-                profundas. Elas podem encontrar problemas de arquitetura que análises mais
-                específicas deixam passar. Essas auditorias são independentes das
-                verificações automáticas de publicação.
-              </p>
-
               <h3 id="dependency-management">Gerenciamento de dependências</h3>
 
               <p>
@@ -386,9 +329,7 @@ export default function SecurityPage() {
               <p>
                 Antes de publicar uma versão ou imagens de desenvolvimento,{" "}
                 <code>mise run verify-deps</code> confere as versões fixas de ferramentas,
-                imagens e GitHub Actions. Também verifica se as versões relacionadas dos
-                ambientes de execução coincidem, além dos hashes e permissões de execução
-                dos clientes de banco de dados incluídos no repositório. Essas verificações
+                imagens e GitHub Actions. Essas verificações
                 cobrem uma lista definida de declarações e arquivos locais. Os gerenciadores
                 de pacotes verificam separadamente as versões dos arquivos de lock e as
                 somas de verificação dos pacotes baixados.
@@ -439,6 +380,24 @@ export default function SecurityPage() {
                 smoke tests de imagens e builds e testes nativos em amd64 e arm64. A
                 publicação aguarda a aprovação de todos os jobs obrigatórios, incluindo as
                 verificações de segurança descritas acima.
+              </p>
+
+              <h3 id="audits-and-advisories">Auditorias e advisories publicados</h3>
+
+              <p>
+                O Databasus é auditado periodicamente, com mais profundidade, por pentesters e por ferramentas de segurança com IA. Essas auditorias podem encontrar problemas de arquitetura que análises mais específicas deixam passar. Elas são independentes das verificações automáticas de publicação.
+              </p>
+
+              <p>
+                As vulnerabilidades corrigidas são publicadas como advisories, com CVE quando atribuído, na{" "}
+                <a
+                  href="https://github.com/databasus/databasus/security"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  página Security do repositório
+                </a>
+                . Os advisories publicados mostram um produto confiável, com manutenção ativa e já testado no uso real. Cada advisory nessa página é uma brecha encontrada e fechada antes que atacantes chegassem a ela. Ferramentas que ninguém audita não têm nada a publicar, o que não significa que não tenham nada a corrigir: ninguém procurou ainda.
               </p>
 
               <h3 id="reporting-a-vulnerability">Como relatar uma vulnerabilidade</h3>

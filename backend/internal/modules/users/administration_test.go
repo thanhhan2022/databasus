@@ -173,6 +173,47 @@ func TestDeactivateUser(t *testing.T) {
 			apiclient.ProblemCodeUnauthenticated)
 	})
 
+	t.Run("keeps the old sessions ended after the user is activated again", func(t *testing.T) {
+		t.Parallel()
+
+		app := apptest.New(t)
+		admin := app.CreateAdmin(t)
+		member := app.SignUp(t, apptest.NewTestEmail("member"))
+		active := apiclient.CreateAPIToken(t, member.Client).JSON201
+		deleted := apiclient.CreateAPIToken(t, member.Client).JSON201
+
+		removed, err := member.Client.DeleteApiTokenWithResponse(t.Context(), deleted.Id)
+		require.NoError(t, err)
+
+		require.Equal(t, 204, removed.StatusCode())
+
+		client := apiclient.New(t, app.URL, apiclient.WithBearer(active.Token))
+
+		require.Equal(t, 200, getUser(t, client, member.UserID).StatusCode())
+
+		requireDeactivated(t, admin, member.UserID)
+
+		inactive := getUser(t, client, member.UserID)
+
+		requireProblem(t, inactive.StatusCode(), inactive.Body, 401, apiclient.ProblemCodeUnauthenticated)
+
+		activated, err := admin.Client.ActivateUserWithResponse(t.Context(), member.UserID)
+		require.NoError(t, err)
+
+		require.Equal(t, http.StatusOK, activated.StatusCode(), string(activated.Body))
+
+		require.Equal(t, 200, getUser(t, client, member.UserID).StatusCode())
+
+		old := apiclient.New(t, app.URL, apiclient.WithBearer(deleted.Token))
+
+		require.Equal(t, 401, getUser(t, old, member.UserID).StatusCode())
+
+		response := getUser(t, member.Client, member.UserID)
+		requireProblem(t, response.StatusCode(), response.Body, http.StatusUnauthorized,
+			apiclient.ProblemCodeUnauthenticated)
+		requireCompletedSignIn(t, signIn(t, app, member.Email, apptest.TestPassword))
+	})
+
 	t.Run("refuses a wrong password to the deactivated user like to anyone", func(t *testing.T) {
 		t.Parallel()
 
@@ -423,7 +464,7 @@ func sendAuthorizedRawRequest(
 	request, err := http.NewRequestWithContext(t.Context(), method, app.URL+"/api/v1"+path, jsonBody(t, body))
 	require.NoError(t, err)
 	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Authorization", "Bearer "+session.Token)
+	request.AddCookie(&http.Cookie{Name: apiclient.SessionCookieName, Value: session.Token})
 
 	response, err := http.DefaultClient.Do(request)
 	require.NoError(t, err)

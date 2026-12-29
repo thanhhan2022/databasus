@@ -4,16 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"regexp"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	pgshared "databasus-backend/internal/engines/postgresql/shared"
 )
-
-// Some builds omit the minor version: "PostgreSQL 16 maintained by ...".
-var versionPattern = regexp.MustCompile(`PostgreSQL (\d+)`)
 
 // Source is the engine's handle on one logical PostgreSQL database.
 type Source struct {
@@ -37,10 +33,14 @@ func (s *Source) GetSettings() Settings {
 type DumpCheck struct {
 	Filter             DumpFilter
 	IsSkipUserMappings bool
+	// ShouldCheckDocumentDBCollections is off for a liveness probe: a saved database whose backup
+	// holds DocumentDB collections is still reachable.
+	ShouldCheckDocumentDBCollections bool
 }
 
-// TestConnection connects, detects the version and checks that the role can read everything the
-// dump would include.
+// TestConnection connects, detects the version, refuses a backup scope holding DocumentDB
+// collections when the check asks for it, and checks that the role can read everything the dump
+// would include.
 func (s *Source) TestConnection(
 	ctx context.Context,
 	logger *slog.Logger,
@@ -59,6 +59,14 @@ func (s *Source) TestConnection(
 	version, err := detectVersion(ctx, conn)
 	if err != nil {
 		return "", err
+	}
+
+	// Before the privilege checks: granting a missing privilege on a collection table would only
+	// lead to this refusal.
+	if check.ShouldCheckDocumentDBCollections {
+		if err := validateNoDocumentDBCollections(ctx, conn, check.Filter); err != nil {
+			return "", err
+		}
 	}
 
 	if err := checkDumpReadPrivileges(ctx, conn, check.Filter); err != nil {
@@ -114,17 +122,7 @@ func detectVersion(ctx context.Context, conn *pgx.Conn) (pgshared.Version, error
 		return "", fmt.Errorf("failed to query database version: %w", err)
 	}
 
-	matches := versionPattern.FindStringSubmatch(versionText)
-	if len(matches) < 2 {
-		return "", fmt.Errorf("%w from: %s", ErrUnreadableVersion, versionText)
-	}
-
-	switch majorVersion := matches[1]; majorVersion {
-	case "12", "13", "14", "15", "16", "17", "18":
-		return pgshared.Version(majorVersion), nil
-	default:
-		return "", fmt.Errorf("%w: %s", ErrUnsupportedVersion, majorVersion)
-	}
+	return parseVersion(versionText)
 }
 
 func closeConn(ctx context.Context, conn *pgx.Conn, logger *slog.Logger) {

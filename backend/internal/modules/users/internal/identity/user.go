@@ -31,20 +31,20 @@ func (r Role) IsValid() bool {
 type Status string
 
 const (
-	// StatusInvited is a user who was invited and has not finished sign-up.
-	StatusInvited  Status = "INVITED"
 	StatusActive   Status = "ACTIVE"
 	StatusInactive Status = "INACTIVE"
 )
 
 // User is a user as other modules see it: never the password hash or the identity provider IDs.
 type User struct {
-	ID        uuid.UUID
-	Email     string
-	Name      string
-	Role      Role
-	Status    Status
-	CreatedAt time.Time
+	ID     uuid.UUID
+	Email  string
+	Name   string
+	Role   Role
+	Status Status
+	// IsRootAdmin is the persisted bootstrap designation; the global role alone does not grant it.
+	IsRootAdmin bool
+	CreatedAt   time.Time
 }
 
 func (u User) IsActive() bool {

@@ -1,399 +1,392 @@
 # Architecture
 
-Databasus backs up and restores the user's PostgreSQL, MySQL, MariaDB and MongoDB databases. It keeps the backups in storages the user picks, such as S3 or a local disk, and reports results through notifiers, such as Slack or email. Users run it themselves, as one Docker container.
+This guide explains how Databasus fits together and why its components work this way. When updating it, describe the boundary or rule that other components must respect and explain why. Leave implementation details in the code, exact behavior and limits in [OpenSpec](../openspec/specs), and operating instructions in program READMEs.
 
-A backup travels through the system like this. A schedule makes a background job start the backup. The backend connects to the user's database over the network or through an SSH tunnel, and runs the dump or replication tool from its own container. The data streams into the storage in small chunks. The backend then records the outcome and sends a notification. Later, a separate verification agent can restore the backup into a disposable container to prove that it works.
-
-Three decisions shape the rest of this document: everything ships in one container, one backend process owns all in-memory state and nothing of ours runs on the database host.
-
-This document explains the system's boundaries, data flow and the reasons behind them. Review checks plans and changes against these rules. Terms follow the [glossary](glossary.md), [testing.md](testing.md) describes the tests, and `openspec/specs` specifies product behavior, including its exact limits.
+See the [glossary](glossary.md) for shared terms and the [testing guide](testing.md) for how we verify the system.
 
 ## System
 
-```
-            browser (SPA)                         verification agent (user's VM)
-                 │ /api/v1                                  │ agent API
-                 ▼                                          ▼
- ┌──────────────── Databasus container ────────────────────────────┐
- │  backend process: HTTP API, background jobs, static SPA          │
- │  embedded PostgreSQL 17: the internal database                   │
- │  client tools of every supported engine version (assets/)        │
- └───────┬───────────────────────────┬──────────────────┬───────────┘
-         ▼                           ▼                  ▼
-  user databases               storages            notifiers
-  (dump, replication)   (S3, local, SFTP, ...)  (email, Slack, webhook, ...)
+Databasus backs up user databases and files to storage the user chooses. The backend serves the web interface, runs scheduled work and records the results in its own PostgreSQL database. This internal database holds the backup catalog and credentials. The backup files themselves live in the selected storages.
+
+```text
+     Browser                         Verification agent
+        │ user API                        │ agent API
+        ▼                                 ▼
+   ┌──────────────────── Backend ────────────────────┐
+   │  HTTP server, background jobs and client tools  │
+   └──────┬──────────────┬─────────────┬─────────┬───┘
+          ▼              ▼             ▼         ▼
+     Internal DB    User databases   Storages   Notifiers
+                    and file hosts
 ```
 
-- **One image, one container.** Installing is one `docker run`, and upgrading is pulling a newer image. A separate database service was rejected, because users managed two images and two volumes and never upgraded the database. A single static binary was rejected, because users would have to install a dozen client tool versions.
-- **The internal database is PostgreSQL.** It always runs inside the container, and the image pins its version.
-- **Client tools are vendored** under `assets/`, per engine, major version and architecture, so the build is reproducible and works offline. The `client-tool-bundles` skill covers adding and refreshing them.
-- **One process per installation** (spec `single-instance-runtime`). It owns the cache, the rate-limit counters, task cancellation and the WAL streamers, so there is no worker process and no shared cache service.
-- **Backups run remotely**, over the network or through an SSH tunnel to a jump host. Managed databases forbid host installs, and an agent on the host would double the release and test surface.
+A scheduled backup streams data from the source to the primary storage. Once the backend commits the backup to the catalog, other jobs can copy it to additional storages. The backend reports the outcome through the configured notifiers. A [verification agent](#verification-agent) can test a PostgreSQL restore in an isolated container.
+
+**One backend process runs each installation.** It owns the cache, rate limits, task cancellation and PostgreSQL write-ahead log (WAL) streams. A second backend would have an independent view of running work and could start competing jobs.
+
+### Deployment
+
+Docker packages the backend, UI, internal PostgreSQL server and client tools in one image. Users upgrade them together without managing a separate database service. We keep versioned client binaries in the repository so builds can reproduce the tool set offline.
+
+The [Desktop distribution](how-to-upgrade-deps.md#desktop-tool-bundles) bundles Electron, the backend, UI, local PostgreSQL and logical backup tools. Application files can move or be replaced without affecting the [private profile](#configuration). Desktop does not ship the physical backup tools.
+
+### Access to user data
+
+The backend connects to PostgreSQL, MySQL, MariaDB and MongoDB directly or through an SSH tunnel. It runs the client tools locally, so it can back up and restore managed databases without installing software on their hosts.
+
+SQLite is the only engine that runs a Databasus program on the source host. Copying a live database over SFTP can mix pages from different transactions. A temporary reader sent over SSH takes SQLite's read lock and streams a consistent snapshot. Shipping the reader with each operation avoids a dependency on the host's SQLite build.
+
+File backups use read-only SFTP operations and work with SFTP-only accounts. Scans and backups walk the same paths so they agree on what to include. Users restore files and SQLite databases themselves.
 
 ## Backend layout
 
-The backend is one Go module that builds the server and the verification agent. Its directories form layers, and dependencies between them point one way.
+The Go backend has one dependency direction.
 
-```
-backend/
-  api/                         openapi.yaml, agent.yaml and the package that embeds them
-  cmd/databasus/               the server and its console commands
-  cmd/verification-agent/      the verification agent binary
-  internal/app/                composition root: config, database, modules, routes, jobs, event wiring, shutdown
-  internal/modules/<name>/     domain modules
-  internal/engines/<engine>/   database engine drivers
-  internal/agent/              the verification agent's code
-  internal/lib/<name>/         shared code without domain logic
-  migrations/                  goose SQL migrations, embedded in the binary
-  e2e/upgrade/                 the upgrade test
+```text
+cmd → app → modules → engines → lib
 ```
 
-- Dependencies point one way: `cmd → app → modules → engines → lib`. `internal/app` is imported only by `cmd`.
-- `lib` knows nothing of engines, modules or `app`, and `engines` know nothing of modules, tables or HTTP.
-- The agent imports only `lib`, `engines` and `lib/agentclient`, the client generated from `agent.yaml`. Modules and `app` never import the agent.
-- `e2e/upgrade` holds only test files and imports only `lib`, `api` and `upgradecheck`. Nothing imports it, so none of it reaches the production binary.
-- No package-level variable holds a dependency. Each module and `lib` service takes `Deps` in `New(deps Deps)`, and `internal/app` builds the whole graph in one place.
-- There are no `init()` functions and no work at import time.
+Only commands import `app`. It reads configuration, constructs dependencies, connects event handlers and owns startup and shutdown. Dependencies enter through constructors. Global variables and package initialization cannot hold or start application services.
+
+Engines know database protocols but have no knowledge of modules, application tables or HTTP. Shared code in `lib` has no domain rules. Production binaries must stay independent of test support and test libraries, including indirect dependencies.
+
+The verification agent and SQLite reader run outside the backend and have narrower dependencies.
+
+- The verification agent shares engine code, libraries and the generated agent client. It has no dependency on the server's modules, database framework or HTTP server.
+- The SQLite reader alone depends on the SQLite driver in production. A small protocol connects it to the server, keeping the driver out of the server binary.
+
+The [backend guide](../backend/AGENTS.md) covers package placement, dependency injection and binary boundaries.
 
 ## Modules
 
-A module owns one domain area and its tables, and the rest of the backend sees only its public contract. This keeps a domain change inside one directory.
+A module owns a domain and its tables. Its only production file at the package root, `module.go`, defines its public interfaces, types, events and constructor. Go's `internal/` boundary hides the implementation.
 
-```
-internal/modules/<name>/
-  module.go     the public contract
-  internal/     handlers, services, repositories, models, split into subpackages by meaning
-```
+Export aliases and constants only for use outside the module. This includes dependencies of externally used declarations. A module's own tests do not justify expanding its contract.
 
-`module.go` is the only non-test file of the module's root package, and Go's `internal/` rule makes everything else unreachable from outside. It declares what other modules may use:
+A module can depend only on modules with a lower number. Modules at the same level are independent.
 
-- the `Module` interface and any other interfaces offered to other modules;
-- the types those interfaces take and return;
-- the events the module publishes;
-- `Deps` and `New`.
-
-Exported aliases and constants belong in `module.go` only when code outside the owning module uses them, or when an externally used contract declaration requires them through its signature, type definition or initializer. Consumers include other modules, application composition, commands, test support and tests outside the module. The module's implementation and its own tests do not establish that need, even when a test uses a separate test package.
-
-The [architecture linter](../backend/tools/archlint) checks these contract boundaries. Its analysis covers the host's default build, including external test consumers; it does not establish usage in excluded build configurations.
-
-| Module         | Owns                                                                                                                                                                             |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `users`        | accounts, sign-in (password, GitHub and Google OAuth, email codes), password reset, instance settings, global roles, the request's `Actor`, the instance admin area              |
-| `workspaces`   | workspaces, members, workspace roles, invitations, ownership transfer, `Authorize`, every audit log view: the global one, a user's and a workspace's                             |
-| `notifiers`    | notifiers and sending a notification                                                                                                                                             |
-| `storages`     | storages, the file lifecycle (write receipts, pending deletions and the deletion worker)                                                                                         |
-| `databases`    | connections to user databases, the notifiers attached to a database, connection tests, read-only and replication users, the last backup time and health status shown in the list |
-| `backups`      | backup configs, logical backups, physical backups and WAL, restores, downloads and restore streams, retention                                                                    |
-| `verification` | verification agents, verification configs and verifications                                                                                                                      |
-| `healthcheck`  | scheduled availability checks of user databases                                                                                                                                  |
-| `telemetry`    | anonymous usage statistics                                                                                                                                                       |
-
-The dependency graph between modules has no cycles. From lowest to highest, the order is: `users`; `workspaces`; `notifiers` and `storages`; `databases`; `backups`; `verification` and `healthcheck`; `telemetry`. A module imports only modules lower in this order.
+| Level | Module            | Responsibility                                                             |
+| ----- | ----------------- | -------------------------------------------------------------------------- |
+| 1     | `users`           | Identity, global roles, instance settings and proof of root admin identity |
+| 2     | `workspaces`      | Membership, workspace authorization and every audit log view               |
+| 3     | `notifiers`       | Notification delivery                                                      |
+| 3     | `storages`        | Storage access and the lifecycle of stored files                           |
+| 4     | `databases`       | Source connections, checks and scans                                       |
+| 5     | `backups`         | User backups, restores and retention                                       |
+| 5     | `instancebackups` | Backup and recovery of Databasus itself                                    |
+| 6     | `verification`    | Restore verification and agent assignments                                 |
+| 6     | `healthcheck`     | Scheduled source availability checks                                       |
+| 7     | `telemetry`       | Anonymous usage reporting                                                  |
 
 ### How modules talk
 
-- Modules talk only through the interfaces in `module.go`.
-- To read a set of records, the consumer calls a batch method with their IDs and joins the results in Go. It never calls a method per record in a loop.
-- The request's user is an `Actor` from `users`: the user ID and the global role. A module never receives a `users` model.
-- Only the workspaces module checks access to a workspace and to anything inside it. A module first looks the object up in its own table and answers 404 when it is missing. Workspace authorization then answers 404 for a non-member and 403 when the role does not allow the action.
-- A lower module that needs something done by higher ones publishes an event declared in its public contract.
-  - Handlers run synchronously, in the publisher's transaction, in the order that the single wiring file in `internal/app` registers them.
-  - An effect outside the database, such as dropping a replication slot, is an after-commit handler. An effect that stays correct after a rollback, such as deleting files that already have a pending deletion, may run inside the handler.
-- If two areas keep needing a SQL JOIN of each other's tables, they belong in one module.
+Call another module through its public interface. Fetch related records in batches and combine them in Go. If two domains routinely need SQL joins across their tables, reconsider the boundary between them.
 
-### Roles inside a module
+To ask a dependent module to act, a module publishes an event. Handlers run synchronously in registration order within the publisher's transaction. External effects such as dropping a replication slot wait for commit unless they remain correct after rollback.
 
-- **Handler** decodes the request through the generated strict server, calls one service method and encodes the response.
-- **Service** holds the rules: validation, authorization, transactions, audit events, notifications. It writes no SQL.
-- **Repository** owns queries of the module's tables and joins the transaction from the caller's context.
+Within a module, HTTP handlers translate requests and responses, services enforce rules and open transactions, and repositories own SQL. [Backend conventions](../backend/AGENTS.md#handlers-services-repositories) describe each role.
 
-[The backend rules](../backend/AGENTS.md#handlers-services-repositories) hold the details of each role, including what a repository returns when it finds no row.
+### Authorization and audit
+
+`users` identifies the caller by user ID and global role. The module that owns a requested object looks it up first. Only `workspaces` decides whether the caller can access it. A non-member gets the same response as for a missing object, so the API does not reveal its existence. A member with insufficient privileges gets a permission error.
+
+Audit events commit with the operation they describe. For external effects, the service records the event immediately after the effect. Each event captures the author's identity so later account changes cannot rewrite history. `workspaces` serves all audit views because it knows both the workspace names and who may see them.
 
 ## Data
 
-Each module owns its part of the internal database. Integrity rules live in the schema where possible, so a bug in application code cannot break them.
+Each module accesses only its own tables through its repositories. The main table takes the module name and related tables use it as a prefix. A shared library can own tables under `lib_<name>_`, accessible only through that library.
 
-- **Ownership.** Each module reads and writes only its own tables, through its repositories. Data of another module comes through its interface, never through a SQL JOIN.
-- **Table names.** The module's main table carries the module name (`storages`), and every other table starts with it (`storages_s3`, `backups_logical`). A `lib` package may own a table named `lib_<name>_*`, such as `lib_audit_events`, and modules use it only through the package.
-- **References between modules.** A foreign key to another module's table is `ON DELETE RESTRICT`, and `CASCADE` is allowed only inside one module.
-  - A backup row describes a file in a storage, and a cascade would delete the row without asking for the file's deletion. With `RESTRICT`, a missing cleanup fails loudly and leaves no orphan files.
-  - The database also refuses to delete a storage, notifier or database that is still referenced, and the service answers that refusal with 409 `in_use`.
-- **Invariants live in the schema** when the schema can express them:
-  - `NOT NULL` and `DEFAULT`;
-  - `UNIQUE` and partial unique indexes for "at most one" rules;
-  - a composite foreign key `(id, type)`, so a provider row cannot attach to a parent of another type;
-  - for a row that references one of two kinds of entities, two nullable foreign keys and `CHECK (num_nonnulls(a_id, b_id) = 1)`, never an untyped `(kind, id)` pair.
-- **Enum values** follow [the backend migration rules](../backend/AGENTS.md#migrations).
-- **Types.** Lists are `text[]`. `JSONB` holds only data we treat as opaque and store in clear, such as webhook headers. Time is `TIMESTAMPTZ`, and all time is UTC. Identifiers are UUIDs with `DEFAULT gen_random_uuid()`, and a row that continues another row of the same module takes that row's ID as its primary key.
-- **Transactions travel in the context** and are never passed as parameters.
-  - Services open transactions through an injected transactor and never hold the connection pool. Repositories in any module join the caller's transaction while honoring the query's own deadline and cancellation.
-  - Work that outlives its caller detaches from the transaction. External effects register after-commit hooks: the outermost commit runs them in order without the transaction, and rollback discards them.
-  - The [database package](../backend/internal/lib/database) supplies the transaction primitives; [backend rules](../backend/AGENTS.md#handlers-services-repositories) define their use.
-- **Secrets** of providers and databases are encrypted per field with the master key and decrypted only where they are used. The cipher is AES-GCM, and an encrypted value starts with `enc:`. Account passwords and agent tokens are hashed.
+Enforce structural constraints in PostgreSQL wherever possible. A bug in one caller should never create an invalid relationship.
+
+- Foreign keys across modules use `RESTRICT`. Cascades stay inside a module. Even there, deleting a backup must never silently erase the record of a file that needs cleanup.
+- Historical records that must survive deletion keep the original ID without a foreign key. Readers must allow for a missing source row.
+- A provider's settings must match its parent's type. A reference with several possible targets uses typed foreign keys and a constraint that selects exactly one.
+- Use UUIDs for row identity and reuse the parent's ID for one-to-one extensions. Store times in UTC and lists in typed arrays. Reserve JSONB for opaque, unencrypted data.
+
+### Transactions
+
+Services open transactions through an injected transactor. The request context carries the transaction across repositories and modules. Each query still respects its own deadline and cancellation. Work that outlives the caller detaches from its transaction.
+
+The outermost commit runs deferred effects in order, outside the transaction. A rollback discards them. This keeps changes in the catalog and actions on external systems consistent.
 
 ### Migrations
 
-The schema changes only through goose SQL migrations in `backend/migrations`, embedded in the binary and applied at startup. `AutoMigrate` is never used.
+The server runs embedded SQL migrations before accepting requests. Each migration runs in one transaction so a failed upgrade can resume on the next start. Migrations within one release may arrive out of order and must work independently.
 
-- **Order.** Migrations may apply out of order, so a migration merged after a later-numbered one still runs. A migration therefore never depends on the order of migrations within a release.
-- **Transaction.** Every migration runs whole in one transaction, so a failed one leaves no partial changes and the next start applies it again. `-- +goose NO TRANSACTION` is not allowed. Migrations run before the server accepts requests, so they can lock tables and need no `CREATE INDEX CONCURRENTLY`.
-- **Older data.** Every migration runs on a fresh install, on an install upgraded through every release and on an internal database restored from an older dump.
-  - A migration that adds or tightens a constraint first repairs the rows that would violate it. Otherwise the upgraded instance does not start.
-  - A migration that moves encrypted values copies them as they are, because SQL cannot decrypt them.
-- **One-way upgrades.** A binary refuses to start when the database's newest migration is newer than its own. On a renamed table it would otherwise fail only at its first request. An unknown migration older than the binary's newest does not stop it, because releases have deleted or renamed migrations.
-- **Testing.** The upgrade test from [testing.md](testing.md) runs every migration against data written by the previous release.
+A migration must work on fresh and upgraded installations. Repair existing rows before tightening constraints and preserve encrypted values byte for byte. The [migration rules](../backend/AGENTS.md#migrations) cover schema conventions.
+
+Upgrades are one-way. If the newest applied migration is newer than the binary supports, the server refuses to start. Restart with the newer image to preserve the data. Older unknown versions can belong to retired migrations. [Instance recovery](#recovery) restores a compatible snapshot without migrating it.
+
+### Secrets
+
+The backend encrypts database and provider credentials field by field with the master key and decrypts them only where needed. It hashes account passwords and agent tokens. [Root-only export](#databasus-backups-and-recovery) is the sole way to retrieve the master key from the server.
 
 ## Engines and providers
 
-Databasus has three families of interchangeable implementations: database engines, storage providers and notifier providers. Each family has a registry keyed by type, and code outside the family never switches on the type.
+Database engines, storage providers and notifier providers each have a registry. Only a registry maps a type to its implementation. This keeps type-specific decisions out of consumers.
 
 ### Engines
 
-Engines live in `internal/engines/<engine>`: `postgresql`, `mysql`, `mariadb` and `mongodb`. An engine connects, inspects privileges, provisions limited users, dumps, restores and finds its client tool. PostgreSQL also streams base backups, rebuilds their manifests and receives WAL.
+A consumer defines the engine capabilities it needs and registers implementations in one place. A restore target, for example, has connection settings but may have no database record. The restore service can therefore choose an engine independently of the `databases` module.
 
-- `postgresql` is split into `logical`, `physical` and `shared`, and `mysqlfamily` holds what MySQL and MariaDB share. `clienttools` holds what the client tool sets of every engine share.
-- An engine's sources offer small sets of methods, because a physical PostgreSQL source and a logical one support different sets.
-- A consumer serving several engines through one shape declares the interface it needs, as `ConnectedDatabase` in `databases` does.
-- That consumer maps each database type to its implementation in one registry of its own, as the logical backup pipeline of `backups` does. The provider registry of `databases` cannot hold those entries, because they open work `databases` knows nothing about, and a restore target has settings but no database row.
-- Restore command construction and outcome handling are shared with the agent, but execution policy stays with each caller: verification differs in ownership, privileges and ignorable errors. The shared code must not pull the server's frameworks into the agent.
+The backend and verification agent share restore command construction and result handling. Each caller decides which privileges it needs and which errors it can tolerate.
 
 ### Providers
 
-**Storage providers** (`storages/internal/providers/<name>`) save, read and delete files and test a connection. **Notifier providers** (`notifiers/internal/providers/<name>`) send a notification and test a channel. [The backend rules](../backend/AGENTS.md#engines-and-providers) list the steps for adding one.
-
-- Each provider owns its behavior, its repository and one table with its settings as explicit columns.
-- The common fields and the type sit in a parent row, in `storages`, `notifiers` or `databases`. Every other table references the parent.
-- The parent repository saves the parent row and, in the same transaction, the provider's settings. A list loads the parents first, then the provider rows in one batch per type.
-- Settings stay in columns for two reasons. The database keeps enforcing `NOT NULL`, `CHECK` and types. Existing rows get a new field's value from `DEFAULT`.
-- Backup configs have the same shape, with the backup method as the type: `backups_configs`, `backups_configs_logical` and `backups_configs_physical`.
-
-## Shared code
-
-`internal/lib` holds code without domain logic, one concept per package, so the directory listing tells what is available. Test support may live there too, but neither production binary may depend on it or on test libraries. This restriction also applies to third-party dependencies.
-
-### Audit events
-
-- Audit events are written through `lib/audit` in the transaction of the operation they describe, or right after an effect outside the database, such as a sent email.
-- Each event stores a snapshot of its audit author, so it reads the same after the user changes or is deleted. Reading it needs no join with `users`.
-- `workspaces` serves every audit log view, because only it can read workspace names and apply each view's access rule.
+Each provider owns its behavior and settings. Common fields live in a parent row. Each provider keeps its own typed columns so PostgreSQL can enforce constraints and supply defaults. The parent and provider settings commit together and load in batches by type. Backup configurations follow the same model for logical and physical methods.
 
 ## HTTP API
 
-Two contracts describe the API, and the servers, test clients and frontend types are generated from them. `backend/api/openapi.yaml` describes what the SPA and users' scripts call, with paths relative to `/api/v1`. `backend/api/agent.yaml` describes what the verification agent calls. The `api-design` skill holds the rules for designing an operation.
+We generate server interfaces and client types from two OpenAPI contracts, [one for the browser](../backend/api/openapi.yaml) and [one for verification agents](../backend/api/agent.yaml). The server rejects requests to routes missing from their contract so they cannot bypass access checks.
 
-- **The contract comes first.** A change starts there, and `mise run generate-api` regenerates the code. Generated files (`*.gen.go`, `*.gen.ts`) are never edited by hand.
-- **Request context.** Application handlers receive the HTTP request's context. Gin contexts stay inside transport adapters and strict middleware, because Gin reuses them after a request finishes. The [generator override](../backend/api/templates/README.md) preserves this boundary for both contracts.
-- **Implementation.** A module implements its generated strict server in `internal/modules/<name>/internal/httpapi`, or in `internal/agentapi` for `agent.yaml`. Operations are assigned to modules by tag. The `system` tag is the exception: it describes the running instance, and `internal/app/systemhttpapi` serves it.
-- **Mounting mistakes.** A route registered without an operation in the contract answers 500, so a mistake cannot expose an operation without its access checks.
-- **Errors** use the `Problem` format (RFC 9457) with a machine-readable `code`, and every operation declares a `default` response with it. An internal error's text never reaches the client, and the frontend chooses its translation by `code`.
-- **Access to the user API.** The `users` middleware authenticates a request, puts the `Actor` into its context and enforces the instance admin mark from `openapi.yaml`. `Authorize` checks workspace access, as [Modules](#modules) describes.
-- **Access to the agent API.** Its operations run on a separate route group behind their own contract guard, and the verification module authenticates each with the agent token.
-- **Lists** are paged with a cursor through `limit` and `after`.
-- **Long operations**, such as a backup, a restore or a verification, answer 202 with the resource in its in-progress state.
-- **Starting a physical backup** is the exception and answers 202 with no body. All triggers record requests for one background dispatch path, so starts can wait for an earlier process to drain without creating competing lifecycle owners. The client observes the resulting backup through the list; [physical backup operations](../openspec/specs/physical-backups/operations/spec.md) define the behavior.
-- **Unknown paths.** A path under `/api` that matches no route answers 404, and every other path serves the SPA.
-- **Compatibility.** A release may break the user API if the same change updates the frontend.
-  - `/api/v1/system/version` and `/api/v1/system/verification-agent` never change, because installed agents update themselves through them.
-  - A running agent calls the agent API of its own release until its next update check, so agent operations ordinarily stay compatible with the previous release.
-  - An explicitly approved proposal may break an agent request shape while preserving discovery and downloads. An old agent may then become stale until it updates.
+Only [fixed public documentation resources](../backend/internal/app/api_docs.go) sit outside the generated API routes so their addresses stay stable across API versions. They reject mixed credentials without signing users in or renewing sessions. Interactive requests go directly to the same instance and follow the usual API access checks.
+
+Modules implement operations by tag. The `system` tag belongs to `app` because it describes the running installation. Transport adapters pass the HTTP request context to application code. Gin reuses its own contexts after requests finish, so those stay inside adapters and middleware.
+
+- **User requests** use the browser session cookie or a [personal API token](glossary.md) as Bearer. After the cross-site check, `users` rejects requests carrying both, even on public routes. On protected routes it resolves the active account and current role and enforces instance admin requirements. [Workspace authorization](#authorization-and-audit) stays with `workspaces`. Emailed confirmations bind to the requesting credential's digest. Only browser sessions have a device and renew a cookie.
+- **Agent requests** use a separate route group. The verification module authenticates each request with the agent's token.
+
+Clients use stable error codes for translation. Internal errors stay on the server. The [API guide](../.agents/skills/api-design/SKILL.md) describes the contract conventions.
+
+Long operations normally return a resource the client can follow. A physical backup start returns an empty `202` because it records a request. One dispatcher handles every trigger and can wait for an earlier process to finish before creating the next backup.
+
+### Compatibility
+
+The frontend ships with the backend, so a change can update both sides of the user API together. Installed agents update independently. Their discovery and download paths, `/api/v1/system/version` and `/api/v1/system/verification-agent`, must remain stable.
+
+Keep agent operations compatible with the previous release unless an approved proposal explicitly allows a breaking request change. An older agent may then lose contact until its next update.
 
 ## Long-running work
 
-Backups, restores and periodic jobs outlive any single request, so they follow one set of rules about starting, stopping and observing work.
+A request can start work that continues after the client disconnects. The backend tracks backups, restores and verifications by ID so an explicit cancellation can stop the right operation. Application shutdown waits for active work before closing its dependencies.
 
-- **Background jobs** share a runner, and each run of a job is a pass.
-  - The runner puts `job_name` and `job_id` into the pass's context and never overlaps two passes of one job.
-  - A job can receive a wake signal to run before its next interval. A buffered signal received during a pass schedules another pass after it finishes.
-  - A failed or panicked pass is logged, and the next pass still runs on schedule. A runner has one lifecycle owner and cannot be started twice.
-  - Health reads use copied [job snapshots](glossary.md#code) and remain available while a pass blocks.
-- **Instance health** is the public `/api/v1/system/health` operation (spec `instance-health`). Raw errors stay in logs. `/system/version` and agent downloads do not depend on it, and Helm probes target `/system/version`.
-- **Permitted pass duration** is a monitoring budget that cancels nothing and changes no schedule, as the [glossary](glossary.md#code) defines.
-- **Supervision** ties the HTTP server and module work to one shutdown lifecycle and drains them before their dependencies close.
-- **External tools** (`pg_dump`, `pg_basebackup`, `pg_receivewal`, `mysqldump` and others) run through `lib/process`. It kills the whole process group when the operation's context ends.
-  - The one exception is the verification agent's detached daemon start, because the daemon must outlive the command that starts it.
-  - After a tool exits, the limit on its standard output covers only waiting for more output. The writer's time to accept it does not count, so a slow storage cannot fail a finished dump.
-- **Goroutines** start only through `lib` helpers that tie them to a context and recover a panic into an error. A bare `go` statement exists only inside `lib` and in tests.
-- **Cancellation.** A running backup, restore or verification is registered under its ID, and a cancel request ends its context.
-- **TimescaleDB restore cleanup** finishes before the result is recorded and the target tunnel closes. It has its own limit within the shared shutdown budget (spec `restores`). An archive failure remains the restore's cause of failure even if cancellation, timeout or shutdown follows.
-- **Shutdown.** SIGTERM or SIGINT cancels the root context, and then:
-  - the HTTP server stops accepting connections and waits for started requests;
-  - the runner starts no new passes;
-  - interrupted backups and restores end with the status `FAILED` and the reason that Databasus was stopping, and the deletion worker gets their files;
-  - WAL streamers stop and keep their replication slots, so the next start resumes them;
-  - the process flushes the logs and exits before the embedded PostgreSQL stops (spec `container-shutdown`).
+### Jobs and health
 
-  A second signal during the shutdown has no effect (spec `application-shutdown`). Work still marked in progress at the next start is failed the same way.
+The shared runner never overlaps two runs of the same job. A wake-up during a run schedules another pass afterwards. An error or panic in one pass leaves later runs scheduled.
 
-- **Time** that drives behavior comes from a clock in `Deps`. SQL receives the current time as a parameter and never calls `now()`.
+Health checks read snapshots so they can report a blocked job. Exceeding a monitoring threshold neither cancels work nor changes its schedule. Version checks and agent downloads remain available independently of instance health.
+
+[Backend rules](../backend/AGENTS.md#long-running-work) keep goroutines tied to a context and use one injected clock for application and database decisions.
+
+### External processes
+
+Each invocation through `lib/process` owns the tool, its workers and its output. The verification agent's detached daemon is the sole exception because it must outlive the command that starts it.
+
+Linux stops a process group. Workers can still be exiting when the main tool returns. A WAL receiver must wait for the old group to disappear before starting a replacement, even if this blocks shutdown indefinitely. Windows waits for the entire job to exit. The [tool lifecycle specification](../openspec/specs/external-tool-lifecycle/spec.md) defines each platform's guarantees on cancellation and crashes.
+
+A slow destination must be able to finish reading tool output. A worker that silently holds a pipe open after the tool exits must eventually be stopped.
+
+SSH and SFTP sessions close on cancellation or loss of contact. The remote SQLite reader exits when its input closes, releasing the database lock.
+
+### Shutdown
+
+Shutdown stops new requests and job runs, drains active requests and interrupts outstanding work. The server marks interrupted backups and restores as failed and schedules their files for cleanup. WAL streams keep their replication slots so they can resume. Logs flush before the embedded database stops.
+
+At startup the backend reconciles work left in progress by a crash. Each job must be able to recover from its durable state without relying on a final shutdown callback.
 
 ## Backup data flow
 
-Backup and restore data streams in bounded chunks with backpressure. The producer, such as a dump tool, `pg_basebackup` or a storage download, cannot run ahead of the consumer by more than a small window. Memory per operation therefore does not depend on the database size, and a slow storage only slows the backup.
+Backups and restores stream bounded chunks. A slow destination slows the producer, keeping memory use independent of database size.
 
-Backup data does not touch the host's disk, with two exceptions:
+When [backup encryption](../openspec/specs/backup-encryption/spec.md) is enabled, the backend encrypts each file before sending data to storage. It derives a separate key for each file from the master key, file ID and a random salt. Readers authenticate the stream one chunk at a time.
 
-- A PostgreSQL restore that runs `pg_restore -j`, excludes extensions or skips user mappings reads the archive more than once. It downloads the archive into a file after checking that the disk has room.
-- `pg_receivewal` writes WAL segments into a local queue before they are uploaded.
+Local storage writes directly to the final file to avoid needing space for a second copy. A file can appear on disk before the catalog commits it. Downloads, restores and copy jobs use only committed copies.
 
-Backups are encrypted per file. The key for each file is derived from the master key and the file's ID with PBKDF2-SHA256, and data is encrypted with AES-GCM in chunks.
+Three operations need local working space.
+
+- Some [PostgreSQL restores](../openspec/specs/restores/spec.md) require a seekable archive or a client that reads from a file. The backend checks available space first.
+- WAL receivers queue segments locally until the primary storage accepts them.
+- [Databasus backups](#databasus-backups-and-recovery) stage one encrypted archive for delivery to several destinations.
 
 ## Stored files
 
-A file in a storage must never lose its owner, even when a backup crashes halfway. Backup code therefore never calls a storage provider directly: every write and delete goes through the file store of `storages`, and every read goes through its storage reader.
+PostgreSQL cannot roll back a write to external storage. The `storages` module therefore tracks every file from the first byte until publication or confirmed deletion. Backup code uses its file store and reader. Only `storages` calls providers directly.
 
-- A write records a pending deletion before the first byte leaves and returns a write receipt. The transaction that publishes the backup spends the receipt and so keeps the file.
-- Any other outcome leaves the pending deletion in place, and the deletion worker removes the file. That covers a provider error, a crash, a rolled-back publication and a cancellation.
-- A terminal failure asks for the deletion in the same transaction that records the failure.
-- A committed deletion request wakes the deletion worker immediately. Full batches schedule another pass, and a finished write wakes cleanup again so files protected during the write can be removed. The periodic pass remains available for retries and recovery after a restart.
-- Every write attempt gets its own object name, because a retry that reused a name would address an object a pending deletion already owns.
-- A provider's delete removes every object it derives from the name, such as chunk objects, part manifests and incomplete multipart uploads. Only a confirmed absence counts as success.
+### Publication and cleanup
+
+1. Each attempt gets a unique name. Before sending data, the writer records a pending deletion. A retry must never reuse a name that cleanup might delete.
+2. The writer protects the file from cleanup until the provider finishes and the writer prepares a receipt. Cancellation keeps that protection until the write returns.
+3. The transaction that publishes the backup consumes the receipt and cancels the pending deletion. A failed write, crash or rollback leaves the cleanup request intact.
+4. Removing a published copy records its deletion in the same transaction. The cleanup worker retries until it confirms absence or an administrator explicitly abandons cleanup.
+
+Local storage must first create the file exclusively. Only the writer that created it can register it for cleanup. A crash before registration can leave an empty file. Cleanup leaves it alone because it cannot distinguish that file from one the user already owned.
+
+Writers and cleanup coordinate through PostgreSQL advisory locks on the storage and file name. Losing the lock session cancels its writers and invalidates their receipts. A crash releases the locks while the deletion requests survive. Committed deletions and completed writes wake the worker. Periodic runs recover missed work.
+
+S3 connection tests reserve a fresh `connection-test-{uuid}/` prefix under the configured prefix. Other writers must leave that prefix untouched through cleanup. After deleting `single` and `multipart`, the test requires a single complete, empty listing. A same-content overwrite can pass readback and a key-only delete can remove a replacement. Tests leave protected versions in place without scheduling cleanup.
+
+A provider must remove the whole file, including its parts and unfinished uploads. For S3, cleanup stays bound to the original destination. New credentials can restore access, but checking a different bucket cannot establish that the original file is gone.
+
+Before upgrading a storage with an invalid S3 endpoint or AWS region, pause writes. Let pending cleanup finish only if the original address is trusted. Correct the settings and rotate any credentials embedded in old URLs, which remain visible to workspace members. Changing the endpoint requires both keys again.
+
+Correcting a URL can change its checkpoint hash even when the recorded destination matches. Leave the request pending. Never rewrite its checkpoint or restore an unsafe URL. Before manual cleanup, verify the account, bucket, prefix, exact keys and versions against live and retained backups. Leave uncertain or protected objects alone. Manual removal does not release the request.
+
+The store records verified protection deadlines even for writes that later fail. [Cleanup](../openspec/specs/storage-file-cleanup/spec.md) waits for those deadlines, then checks protection and versions again. Uncertain deletions stay pending.
+
+Cloudflare R2 enforces native bucket locks at deletion. A lock can block removal after the catalog entry and some parts are already gone. The backup is then unavailable for restore. Cleanup retries at the original destination after a confirmed lock refusal.
+
+### Backup copies
+
+The first storage in a backup configuration is the primary. Publishing a logical dump or physical backup artifact there also schedules copies to all other selected storages. Adding a storage schedules copies of existing data.
+
+Copying after publication costs an extra read. It also lets the source release its snapshot without waiting for the slowest destination. WAL segments leave the local queue as soon as the primary accepts them. Otherwise a failed secondary could fill the queue and interrupt WAL reception.
+
+Copy jobs stream the original bytes from an available copy, preserving any encryption. Separate capacity for WAL and large backups keeps a long transfer from delaying WAL. Secondary copies may lag, so each storage can have a different recovery window.
+
+Repeated target failures raise a [storage write incident](../openspec/specs/storage-write-incidents/spec.md). The catalog records the incident so restarts preserve its timing and notification history. Databasus never changes the primary automatically. The configured order remains the single authority for where new backups and WAL go.
 
 ### Storage switches
 
-A storage switch activates the new storage immediately and cleans up the old files afterwards. Specs `backup-storage-assignment` and `storage-file-cleanup` hold the product rules and limits; the glossary defines the [cleanup queue and scope](glossary.md#code). The following rules keep concurrent writes and cleanup consistent.
+Changing the storage list takes effect in one transaction. File cleanup follows asynchronously. Several rules keep concurrent operations safe.
 
-- **Protect running writes.** A write holds a session advisory lock for its storage and file name, from before pending registration through provider completion and receipt preparation.
-  - Uploads share one reserved connection per active file store. Deletion attempts try the matching transaction lock and skip protected files.
-  - Cancellation keeps protection until the write returns. Session failure cancels writers and rejects receipts; process death releases locks but leaves durable deletion obligations.
-- **A switch commits in one transaction:** the target config, the workspace transfer and notifier changes, the removal of the old backup catalog and scoped file-deletion requests.
-- **Authorize the current state.** Config saves re-read and authorize the database under database and config locks. The workspace read there decides storage ownership and acceptance scope, so concurrent transfers cannot leave a stale decision.
-- **Keep one queue.** `storages` owns durable deletion obligations until confirmed absence or explicit storage removal. Attribution survives removal of the database or workspace, and duplicate requests retain their original scope. A valid lease protects each attempt; counts measure started deletions, not row reservations. Consumers read current counts in batches instead of copying cleanup state.
-- **Delete storage explicitly.** Ordinary removal refuses outstanding queue entries, including protected uploads; live references take priority. Explicit abandonment deletes the storage and its queue entries atomically and records a bounded audit snapshot. Neither path contacts the provider. Workspace removal applies the ordinary guard to every storage and rolls back the whole deletion on refusal.
-- **WAL stays consistent after cleanup.** After removing old physical FULLs, cleanup reconciles WAL and timeline history against the surviving completed FULLs. This includes WAL and history that ordinary cascade deletion skipped because a FULL was running.
-- **Reject publication into replaced storage.** Physical work validates its captured storage generation and selection in the publishing transaction, including receipt consumption and reuse of existing files. Cleanup must still identify unfinished writes after a config is cleared.
-  - After-commit cancellation drains old work while retaining its busy reservation. Separate WAL claim identities prevent an old exit or heartbeat from affecting a new owner.
-- **Lock order.** Scheduling and physical config changes acquire the physical-history lock before database and config locks. Publication takes database and config locks without waiting for the physical-history lock.
+- **Authorize the current state.** Recheck access and ownership under the database and configuration locks. A concurrent workspace transfer must never let a stale permission check authorize a change.
+- **Commit related changes together.** Update the configuration, workspace and notifier assignments, planned copies and deletion requests together. Removing a destination also removes backups left without a stored copy and incrementals that depend on them.
+- **Reject stale writes.** Publication checks the attempt and the original storage selection. Reordering preserves that selection. Removing and re-adding a storage creates a new one. Physical writes also check that the backup history has not reset. A rejected WAL upload leaves its local segment for the current primary.
+- **Protect downloads.** A restore stream selects its files at the start. Refuse changes that would remove physical copies while the stream runs. Writers can stop after commit instead. Blocking removal during every WAL write would make a busy primary impossible to replace.
+- **Keep cleanup accountable.** Deletion requests retain their original scope even after a database or workspace disappears. Ordinary storage removal refuses outstanding work. Workspace removal applies that check to every storage. Explicit abandonment records an audit event and can leave files behind.
+
+Scheduling and configuration changes lock physical history before the database and configuration. Publication locks the database and configuration without waiting for the history lock. This prevents a cycle between publication and a change waiting for active work.
+
+The specifications cover [storage assignment](../openspec/specs/backup-storage-assignment/spec.md) and [physical copies](../openspec/specs/physical-backup-copies/spec.md).
 
 ## Physical backups
 
-Physical backups copy a PostgreSQL cluster's files, using the native PostgreSQL 17 stack:
+Databasus uses PostgreSQL's native tools and archive format for full backups, incremental backups and WAL replay. The [backup method](../openspec/specs/physical-backups/backup-method/spec.md) requires PostgreSQL 17 or later and excludes custom tablespaces. Incremental backups require WAL summarization.
 
-- `pg_basebackup` for full backups;
-- `pg_basebackup --incremental` against the parent's manifest for incremental ones;
-- `pg_receivewal` for the WAL stream;
-- `pg_combinebackup` on restore.
+A base backup streams directly to storage with its own WAL. A replication slot retains that WAL until the backup ends. Compression on the source reduces network traffic, but `pg_basebackup` cannot embed the manifest with server compression. Databasus rebuilds the manifest from the stream and stores it separately so the next incremental backup can use it.
 
-PostgreSQL owns the backup format and the block-level incrementals. Product rules follow from this choice: PostgreSQL 17 and later only, WAL summarization required for incrementals, no custom tablespaces and only completed WAL segments uploaded. The specs under `openspec/specs/physical-backups` state them.
+### Concurrent work
 
-- **Stream one archive.** The base backup streams a tar archive, including its WAL, straight into storage. A per-backup replication slot retains the WAL until the backup ends.
-- **Compress on the source.** Server-side compression reduces traffic over the source link, which client-side compression and local staging cannot do.
-- **Codec fallback.** Without zstd on the source, the codec falls back to gzip and then to none. Every backup tries zstd first.
-- **Manifest.** With server compression, `pg_basebackup` cannot embed `backup_manifest`, so Databasus rebuilds it from the tar stream and stores it as an encrypted sidecar file for `--incremental`.
-  - Speaking the replication protocol directly would avoid the rebuild, but we would then maintain our own `pg_basebackup`.
-- **Coordinate status and files.** One lifecycle owner commits each transition with its file obligations. Completion records database success before updating the backup, preserving database-before-backup lock order. Cancellation and deletion commit before the process stops; the database remains busy until its old run ends.
-- **Reserve each database once.** Full and incremental backups share one table, with restrictive references to their parent and root full backup. A unique constraint permits only one in-progress backup per database; that row reserves the database.
-- **Scheduling and cleanup agree on chain state.** Idle scheduling avoids transactions and unnecessary chain reads. Dispatch rechecks the decision under the history lock shared with orphan WAL cleanup, so a backup cannot start against history being removed.
-- **Separate periodic scheduling from requests** (spec `physical-backups/background-load`). The full scheduler evaluates enabled configs with a fixed query count; the request job reads only pending requests, so manual starts stay fast. Polling committed configs avoids depending on every request writer to send a wake-up signal.
-- **Separate reported health from live control.** API health comes from stored WAL samples and persisted source identity refusals. The streamer's live tracking sends notifications and controls receiver pauses, slot rebuilding and WAL rotation.
-- **Verify the session that supplies WAL.** The physical engine checks the saved cluster identity on each connection that receives WAL or mutates a WAL slot. A separate preflight check leaves a routing race between connections. Session handoff preserves upstream TLS and leaves WAL writing and timeline handling to PostgreSQL's client. The backups module owns retries and persisted identity refusals; a refusal remains unresolved until verified streaming resumes.
-- **Timeline history.** One publisher acquires history with identity verification on the same replication session. It needs replication privileges and a temporary WAL sender, not server-file access. Acquisition and cleanup are bounded; publication validates history while preserving the source bytes and retains local work until it succeeds. It follows the same write-receipt and storage-generation rules as other archived files.
-- **Restore.** The user restores from a downloaded restore set with the recovery script Databasus serves. Archive replay above timeline 1 requires the selected timeline's published history in the FULL's storage. Restore tokens, downloads and coverage share that prerequisite. Without history, latest recovery stops at a completed backup and a later requested time is unreachable. A valid FULL remains completed, and explicit backup recovery needs no separate history because the backup includes its own WAL.
-  - PITR time bounds use complete source transaction timestamps from the selected timeline's archived WAL. WAL receipt time measures archiving, because delayed ingestion cannot establish which source transactions can be recovered. WAL without transaction evidence does not extend that time bound. [Patroni guidance](postgresql-patroni.md) explains recovery gaps after promotion.
+Only one physical backup can run per database. The dispatcher rechecks the chain under the same history lock that protects WAL cleanup. Cancellation and deletion commit before the process stops, and the database stays busy until the old run ends.
+
+A committed artifact always has at least one stored copy. Each selected storage also has a record of its copy, even while delivery is pending. Restore, retention and monitoring can rely on the same catalog without independently deciding which artifacts exist.
+
+A restore can read different artifacts from different storages. It can switch copies only before reading the first byte of an artifact. To report what one storage alone can restore, the backend applies the same rules using only copies available there.
+
+Changing storages preserves history while a chain can continue. If a change breaks the last chain, a new history starts with a full backup. Clearing the list interrupts WAL archiving, so reassigning storage cannot bridge that gap. A reset invalidates old writes and discards the old local WAL queue.
+
+### Source identity
+
+A network address can start routing to a different cluster between connections. The engine verifies cluster identity on the same session that receives WAL, reads timeline history or changes a replication slot. A separate preflight check cannot protect that session.
+
+A major upgrade can restart WAL numbering. When both the system identifier and major version change to a supported combination, Databasus records a [new source cluster](../openspec/specs/physical-backups/source-clusters/spec.md) and requests a full backup. A different cluster on the same major or an unsupported major stays blocked.
+
+Each backup, WAL segment and history file belongs to one source cluster. Its queue, restore sets and retention decisions stay separate from those of other clusters. A restore uses the major version of its source cluster.
+
+### Recovery after promotion
+
+Promoting a replica creates a new timeline. Its history file records where it diverged from its parent. Databasus archives completed WAL segments and verifies timeline history before publishing it. A promotion alone does not reset backup history.
+
+Restores, incremental backups and retention follow the same path through the recorded timelines. Missing or conflicting history stops replay at the fork. The backend tries to recover missing history from the source and protects WAL while it waits. A full backup remains usable on its own because it includes its WAL.
+
+Point-in-time recovery uses timestamps of complete source transactions on that path. The time Databasus received a segment tells us how quickly it was archived. It cannot establish which transactions are recoverable. WAL written on the old primary after the fork cannot extend the new timeline's recovery window.
+
+Users restore a downloaded set with the supplied recovery script. See [recovery around a promotion](postgresql-patroni.md) and the [physical backup specifications](../openspec/specs/physical-backups).
+
+## Databasus backups and recovery
+
+A Databasus backup protects the installation itself. It includes accounts, settings, encrypted credentials and the catalog. The backup files referenced by that catalog remain in their original storages.
+
+The `instancebackups` module produces one encrypted archive on the data volume. Each destination receives that archive independently. Staging lets a failed delivery retry without repeating the dump or delaying other destinations.
+
+Destinations refer to existing workspace storages, so workspace editors retain their usual rights. A late upload cannot publish after its destination leaves and rejoins the list. Removing the last destination is forbidden. [Protection alerts](../openspec/specs/databasus-backup-alerts/spec.md) reach the root admin through instance mail independently of workspace notifiers.
+
+### Master key
+
+The archive authenticates its source release, schema identity and end of file. It never contains the master key. Anyone with both the archive and the key can decrypt the installation's stored credentials, so the owner must keep the key separately.
+
+Only the root admin can [export the key](../openspec/specs/master-key-export/spec.md). Downloads require a short-lived, single-use token. Export and replacement through the UI require a second factor when the installation requires one. The server never logs the key or verification code.
+
+### Recovery
+
+Recovery requires the exact source release and a compatible schema. Recover first, then upgrade normally. Two entry points protect different kinds of installations.
+
+- **Startup recovery** runs before modules access the database. It accepts only fresh or automatically initialized installations. A refusal stops startup and leaves the target unchanged.
+- **UI import** can replace existing user data. It requires root admin's session or personal API token and explicit confirmation. The server drains active work, replaces the state and rebuilds the application in the same process.
+
+PostgreSQL switches databases in one transaction. If the switch fails, the original database and key stay in place. The filesystem cannot participate in the transaction, so a journal outside the database records progress. After a crash the server can resume without importing the same archive twice.
+
+If the key cannot be installed after the database switch, the server refuses requests and retains the staged key for the next start.
+
+Console commands do not read the recovery journal or compare the master key with its recorded value. Run commands that open the internal database only outside recovery. After an interruption, start the server and let recovery finish first. Otherwise, a command could update a database about to be replaced or use the wrong key.
+
+Both paths restore personal API tokens with their owners as of the snapshot. Tokens deleted later work again, and tokens created later disappear. Recovery clears browser sessions, temporary credentials and verification agent tokens and marks unfinished work as interrupted. The snapshot's deletion requests may be stale, so recovery drops them instead of risking deletion of files still in use. Physical backups start a new chain because the old local WAL queue is gone.
+
+The [recovered instance](../openspec/specs/databasus-recovery/spec.md) resumes schedules and writes immediately. The old instance must be stopped first, or both can write to the same storages and databases.
 
 ## Verification agent
 
-The verification agent is a CLI worker on a machine the user provides. It proves that backups restore: it sends capacity heartbeats, claims verifications, restores each backup into a disposable PostgreSQL container through the Docker or Podman API and reports the result. It has no HTTP server and no database schema.
+The agent runs on a machine the user provides. It reports capacity, claims work from the backend and restores backups into disposable PostgreSQL containers through Docker or Podman. It has no HTTP server or database of its own.
 
-- **Distribution.** The agent ships inside the Databasus image and is downloaded from `/api/v1/system/verification-agent`. Both binaries are built from one commit, so after self-update the agent shares the backend's contract and engine code. Before that update its requests may be rejected.
-- **New work** goes only to an agent with [assignment eligibility](glossary.md#product) (spec `backup-verification`). The verification service checks it after authentication and request validation, before locking any pending row. An ineligible agent gets the empty `204` of `claimVerification`, and the verification stays pending for another agent.
-- **Heartbeats and claims run independently**, so a first claim may find no accepted heartbeat yet and retries on its next poll.
-- **An agent whose eligibility has expired** stays listed, so an administrator can find and repair it. Work already running continues until the scheduler's stale-run pass requeues or fails it.
-- **Failure diagnostics.** Agent and server both redact diagnostics before storage or delivery. SQL bodies and row values are excluded because they can imitate diagnostic prefixes. The final diagnostic belongs atomically to the failed attempt and its verified owner; other outcomes clear it. Detail reads require authorization, while lists and notifications expose only a short summary. [Backup verification](../openspec/specs/backup-verification/spec.md) defines the payload bounds and outcome rules; [shared redaction](#logs) applies as well.
-- **Updates.** The agent periodically checks the server version and atomically replaces its executable, so its account needs write access to the executable's directory. The upgrade test exercises the [manual recovery procedure](testing.md#manual-agent-recovery) for a failed replacement.
+A recent accepted heartbeat makes an agent eligible for new work. Losing contact stops new assignments. The server tracks ownership of each attempt so a late result cannot replace another agent's result.
+
+A restore can execute code from a backup as a database superuser. Containers have only loopback networking and publish no ports. The agent runs commands inside them through the container API, keeping the host network out of reach.
+
+- [Logical verification](../openspec/specs/backup-verification/spec.md) skips ownership and grants. When the archive contains row-level security policies or enables them, the agent skips those entries and object comments too. A successful restore says nothing about skipped entries.
+- [Physical verification](../openspec/specs/physical-backup-verification/spec.md) uses the same restore set and recovery script as a user. The server fixes the target when the agent starts reading the set and checks that WAL replay reached it. The agent checks transfer integrity and backup manifests inside measured disposable storage. Cleanup applies only to agent-owned copies. Manual recovery preserves user inputs.
+
+Both sides redact diagnostics before storing or sending them. SQL bodies and row values can imitate diagnostic messages, so they are excluded. Only authorized readers can see details. Lists and notifications show a summary.
+
+The agent periodically downloads a matching binary from the backend and replaces itself atomically. Its account needs write access to the executable's directory.
 
 ## Configuration
 
-Settings come from environment variables, with `.env` as an optional local source.
+The backend selects Docker or Desktop from the process environment before reading files. It validates required settings once at startup and gives each module only the values it needs.
 
-- `app` parses them once at startup into a typed structure through `lib/config`.
-- When a variable is missing or invalid, `app` refuses to start with a message that names it.
-- Each module receives only the values it needs through `Deps`.
-- Paths inside the data volume, such as backups, temp files and the master key, are derived from one data directory.
+Docker accepts server configuration from the environment and an optional settings file. Desktop uses a private profile shared by the backend and console commands. The launcher controls access to the profile and prepares connection settings for the local services.
+
+The Desktop launcher waits up to two minutes for the backend it started to confirm [readiness](glossary.md). Another process listening on the same port cannot make startup appear successful.
+
+Each Desktop profile has separate browser storage and one sandboxed window. Closing the window keeps scheduled backups running. A stable local origin preserves sessions across port changes. The backend checks identity and access.
+
+Installed Desktop checks GitHub and downloads the matching release package in the main process. The isolated preload passes progress to the page and forwards trusted button clicks. Only the current local main frame can request that the launcher open or reveal the current package. The launcher owns the path and checks the private directory, file type and size before use.
+
+On ordinary exit, the launcher stops the backend before PostgreSQL. Once the OS accepts an installer request, the launcher exits immediately and skips this cleanup. If the launcher exits during an update or crashes, the backend retains the profile lock while it cancels startup or tries to finish active work. It has 15 seconds to exit. Package replacement can interrupt that work. During normal shutdown the launcher forces termination after 16 seconds.
+
+The launcher claims the Electron instance lock in the verified profile root before taking the profile lock. A second launch forwards its intent and exits. A manual launch requests the window even during startup. The launcher must hold the profile lock before preparing browser storage and settings. The backend inherits this lock so that a new launcher cannot write until it exits. On both platforms the single-user PostgreSQL probe and WAL reset also inherit the lock. If ordinary recovery fails on an idle cluster, the launcher logs the data loss risk before one forced WAL reset. Windows requires evidence of a WAL recovery error from the current probe because termination codes alone are ambiguous. A reset can leave inconsistent data. Check the database log. Recovery from backup may be necessary.
+
+Linux checks file ownership and permissions. Windows requires a local profile with an owner-only access control list and rejects redirected storage. Both check the process account, executable, data directory and listening socket before reusing or stopping PostgreSQL. If the launcher cannot confirm shutdown, it exits unsuccessfully and keeps the profile settings. Check the process using the profile and close it normally before retrying. Never remove a live server’s PID file.
+
+The launcher requires exclusive access to change service settings or data. Unsafe storage stops preparation. Damaged settings stay untouched. Port changes preserve the database password and take effect atomically once the affected services can safely switch. Checking a port does not reserve it.
 
 ## Logs
 
-The backend logs through `log/slog` from `lib/logging`, and every record can be traced to its request or job.
+The server assigns its own request IDs so clients cannot attach activity to someone else's trace. Request, job and entity IDs travel with the operation. The log handler masks email addresses, secret fields and recognizable secrets in messages before any destination sees them.
 
-- **Sinks.** Every record goes to stdout and to a rotating JSON file in the data volume. The file is the forensic copy that survives a lost database, so audit events go to it too.
-- **OTLP.** An optional OpenTelemetry collector gets the records too, because OTLP is the one protocol every log backend speaks. When it is down, its records are dropped and requests keep running.
-- **Request IDs.** The first middleware gives every request a fresh `request_id`, returned as `X-Request-Id`. An incoming `X-Request-Id` is ignored, so a client cannot stitch its actions into another trace.
-- **Context.** `request_id`, `job_name`, `job_id` and entity IDs added with `logging.With` travel in the context, and the log handler adds them to every record.
-- **Format.** Messages and keys follow [the backend logging rules](../backend/AGENTS.md#logging).
-- **Masking.** Before any sink sees a record, the log handler masks three things: email addresses, attributes whose names mark a secret (password, token, secret, key, authorization, cookie) and known secret patterns inside messages. Audit records identify the author by user ID, so the file keeps its forensic value.
+Logs go to standard output and a rotating file on the data volume. The `--create-api-token` command sends console logs to standard error so scripts can capture the token alone on standard output. The file includes audit events with user IDs so investigators retain a record even if the internal database is lost. An unavailable OpenTelemetry collector can lose records without blocking requests.
 
 ## Frontend
 
-The frontend is a single-page application that the backend serves as static files. It is organized in the layers `app -> pages -> widgets -> features -> entities -> shared`.
+The backend serves a single-page application. Dependencies point down through the following layers.
 
-Dependencies point only downward, and slices on one layer do not import one another. `app` and `shared` contain segments that may depend on each other. The owner of a screen or a reusable interaction is therefore visible from its directory, and domain changes do not spread through hidden cross-imports.
+```text
+app → pages → widgets → features → entities → shared
+```
 
-The [FSD skill](../.agents/skills/feature-sliced-design/SKILL.md) gives the placement methodology and its pinned upstream source. The boundaries below take precedence over the upstream alternatives.
+A slice groups code for one page, interaction or domain concept. Slices on the same layer cannot import one another. Cross-slice imports use the target's public API. Within a slice, use direct imports. Segments within `app` or within `shared` can depend on one another.
 
 ### Where code lives
 
-- **Start in the page.** A screen owns its local UI, requests, state and validation. Extract a feature for an independently reusable interaction and an entity for a domain model with real consumers. Similar-looking code alone is no reason for a new boundary.
-- **Compose in app.** App owns providers, navigation and the choice of screen. A reusable shell in widgets receives children or slots and does not import pages. Tabs and URLs stay stable when responsibilities move between layers.
-- **Use each slice's public API.** External consumers import its `index.ts`, including for types and dynamic imports.
-  - A barrel cannot authorize an otherwise forbidden dependency.
-  - Inside a slice, code imports its own modules directly.
-  - Shared libraries and test infrastructure may expose focused entry points without a single shared-layer barrel.
-- **Keep domain operations with their owner.** A domain API facade keeps its URLs, filters, request bodies and product policy in an entity, feature or page. Shared API holds transport, session-token plumbing, generated types, response normalization and the query client defaults. Domain-independent cursor traversal may be shared.
-- **An alias of a generated schema names a domain concept.** Keep aliases with their owner, and keep tiny shape aliases with the unit they describe.
-- **File layout.** Every script module sits in a layer, apart from the [source-root exceptions](../frontend/AGENTS.md#architecture-and-skills). The [import-path convention](../frontend/AGENTS.md#import-paths) uses the `@/` source-root alias so references have one spelling regardless of the importing file's location. TypeScript, Vite, Vitest, the browser-test loader and architecture checks resolve that alias consistently, including when tooling consumes source modules. The spelling does not change dependency boundaries; architecture checks also recognize relative references in their fixtures.
+Start with the page. It owns its UI, requests, validation and state. A large page can group related code into local areas without creating new slice boundaries. Extract a feature when an interaction has independent consumers and an entity when several consumers need the same domain model.
 
-### Database page layout
+`app` composes providers, navigation and screens. Widgets receive content and callbacks. The shell can control its layout without importing pages. Pages compose domain editors and decide what happens after a save.
 
-The database page is one slice. Local areas group each responsibility's UI, state, requests and supporting logic; technical subdirectories exist only where they hold code. Root UI composes the page, list and tabs, while root libraries hold logic shared across areas. Tests stay beside their units, with page-composition tests beside the root UI.
+Domain APIs keep URLs, filters, request bodies and product decisions with the owning page, feature or entity. Shared code handles transport, generated types, query defaults and generic pagination. These boundaries take precedence over alternatives in the [Feature-Sliced Design guide](../.agents/skills/feature-sliced-design/SKILL.md). The [frontend conventions](../frontend/AGENTS.md#architecture-and-skills) cover imports and types.
 
-Local grouping creates no additional dependency boundary: areas import each other directly, while external consumers use the page's public API. The [page directory](../frontend/src/pages/databases) shows the areas without duplicating their inventory here.
+### Sessions and navigation
 
-### State and effects
+The browser holds the session in a cookie the application cannot read. The first protected request establishes whether the session is valid. Only the active sign-in attempt can accept its callback and return to a validated local destination in the same tab.
 
-- **Keep state near its lifecycle.** Screens and interactions own drafts, selection and asynchronous work. App owns application lifecycle; domain hooks stay with the domain. Shared code may own generic transport and pagination mechanics.
-- **Separate server state from interaction state.** TanStack Query owns ordinary reads; app composes its client and shared API owns its defaults. Reads belong to a session and visit, honor cancellation and cannot expose a previous visit's data. Explicit operations have no offline queue or automatic retry. Screens retain polling, permissions, errors and reconciliation; generic query helpers do not acquire product policy.
-- **Guard completion as well as dispatch.** A request accepted by the transport can become obsolete before it finishes. Session changes, newer reads and closed editing interactions revoke its right to change UI state. Draft acknowledgement must preserve newer input.
-- **Cleanup** cancels unused reads, stops polling and removes subscriptions. Cancellation reaches every cursor page. Parallel work either cancels unfinished siblings after a required failure or waits for them when refusal handling needs all outcomes. One observer leaving cannot cancel work still needed by another, and setup after cleanup must work again.
+When the account changes, the application cancels reads and clears cached requests, selections and confirmations before showing the next account. A late response cannot restore an old account's data or sign out a newer session. Language and theme belong to the browser and survive the change.
 
-The [API request specification](../openspec/specs/frontend-api-requests/spec.md) defines freshness, polling and cancellation behavior. [Frontend effect rules](../frontend/AGENTS.md#effects-and-rendering) describe dependencies, current-value callbacks and lint exemptions.
-
-### Session and startup
-
-- **Shared session state owns account transitions.** Token and user form one coherent snapshot with a generation. Only the active authentication interaction can accept sign-in; an old response or 401 cannot replace or invalidate a newer session.
-- **Account transitions reset account-owned state.** Navigation, selections, confirmations and cached requests belong to the account. App cancels reads and clears query and mutation stores synchronously on a session change, while other providers stay mounted so transition feedback survives. Language, theme and version-reload cooldown belong to the browser instead.
-- **Startup and shell have separate owners.** App accepts essential startup data together, derives capabilities and owns workspace selection and version polling. The shell widget receives slots and owns viewport and drawer presentation.
-- **Authentication intent stays in its tab.** Sign-in attempts are single-use and bind the provider callback to a validated local destination. New intent, unmount or session replacement invalidates an older completion. External, malformed and callback destinations are rejected.
-- **Theme infrastructure stays in shared.** Semantic roles feed both library configuration and Tailwind utilities; [frontend design](frontend-design.md) explains presentation.
-
-[Frontend session](../openspec/specs/frontend-session/spec.md) and [navigation](../openspec/specs/frontend-navigation/spec.md) define account transitions and sign-in destinations.
-
-### Addressed navigation
-
-- **App owns URL navigation.** The authenticated shell stays mounted while the address chooses the workspace, section and database. Screens expose controlled selections and callbacks; shared navigation owns path construction without resource fallback policy.
-- **Addresses take precedence over preferences.** Domain pages validate resource membership against accepted, complete data independently of search. Missing or forbidden resources reconcile within the addressed workspace; transient failures retain the requested destination. Stale reads cannot redirect a newer navigation.
-- **History distinguishes intent from reconciliation.** Deliberate navigation pushes history, while normalization and access fallback replace it. Back and Forward revalidate addresses rather than revive stale selections.
-- **Mutation selection has a lifetime.** Leaving a selected resource revokes a pending action's right to select another, even after returning. A tab change within the continuously selected database retains that right. Unmounted views show no late feedback.
-
-[Frontend navigation](../openspec/specs/frontend-navigation/spec.md) owns path syntax, fallback destinations, tab defaults and exact history behavior.
+The URL takes precedence over saved preferences. The application owns navigation and the page checks whether a requested resource belongs to the selected workspace. Temporary failures preserve the requested destination. A stale response cannot redirect a newer visit. See [sessions](../openspec/specs/frontend-session/spec.md) and [navigation](../openspec/specs/frontend-navigation/spec.md).
 
 ### Editors and resource pages
 
-- **Editors own acceptance.** They hold drafts, acknowledged baselines, persisted identity and response-acceptance rules. A response may acknowledge submitted values without replacing newer input; completion selects and closes only a fully acknowledged submission.
-- **Test approval belongs to the tested settings.** Any settings change invalidates approval, including a change away and back. Reusable connection forms own approval; their containers own saving.
-- **Resource pages own collection policy.** Domain reads, access handling, refresh timing and mutations stay with the page. Shared hooks may handle request lifetimes and local reconciliation. Shared lists, selections and transfers receive content and callbacks, without resource APIs, permissions or domain editors. Workspace changes recreate workspace-owned screens.
-- **Database pages compose editing features.** One controlled connection form serves creation, settings and restore targets. Containers own their drafts, saving and navigation; entity-owned draft types distinguish these scenarios so a restore target cannot request a stored secret. Only pages compose storage and notifier editors, and backup-config editors own storage-switch confirmation.
-- **Background observations cannot overwrite drafts.** Cleanup counts and other live observations update independently of submitted settings. Their failures and retry actions stay with the relevant field, preserving the latest accepted state.
-- **Screen tests reuse real providers** without importing app and replace only HTTP, as [testing](testing.md#frontend-tests) describes.
+TanStack Query manages server reads. Screens decide when to refresh, which permissions apply and how to handle failures. Unused reads and polling stop when their last consumer leaves. Explicit operations never enter an offline queue or retry automatically.
 
-[Database screens](../openspec/specs/frontend-database-screens/spec.md), [database connection](../openspec/specs/frontend-database-connection/spec.md) and [storage assignment](../openspec/specs/backup-storage-assignment/spec.md) define the detailed editing and cleanup behavior.
+Check whether a response still applies when it arrives. For example, a user can edit a field while a save is in flight. The editor records which values the server accepted and preserves later edits. Background refreshes must also leave drafts intact.
 
-## End-to-end suites
+A reusable connection form tracks which settings passed a connection test. Any edit invalidates that result. The enclosing screen owns saving and navigation. Separate draft types keep restore targets from requesting stored secrets.
 
-The root `e2e/` directory holds suites that use the application image only from outside.
-
-- `e2e/browser` drives the image through its screens and imports nothing from `backend/` or `frontend/`. An internal rename therefore cannot break it, and a defect that exists only in the image can fail it.
-- It tests a candidate built from the commit and the same `Dockerfile`. Publishing rebuilds the image with the version chosen after the checks, so the published image is not byte-identical to the candidate.
-- `e2e/docker-storage` checks the image on the host filesystems users run.
-
-## Automatic checks
-
-Lint rejects dependency-boundary violations, code-convention violations and stale API generation. Frontend architecture checks have no list of tolerated findings. Test files are checked too, but production boundary rules allow test-only application composition and goroutines. The [backend](../backend/AGENTS.md) and [frontend](../frontend/AGENTS.md) rules hold coding conventions and suppression requirements. Commands are listed in the root [development guide](../AGENTS.md#development-environment); check implementations and configuration live with the code they check.
+The [request rules](../openspec/specs/frontend-api-requests/spec.md) and [database screens](../openspec/specs/frontend-database-screens/spec.md) specify cancellation, polling and editing behavior.

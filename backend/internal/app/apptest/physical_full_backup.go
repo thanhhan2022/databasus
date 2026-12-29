@@ -10,7 +10,10 @@ import (
 type PhysicalFullBackupSeed struct {
 	ID         uuid.UUID `json:"id"         gorm:"column:id;type:uuid;primaryKey;default:gen_random_uuid()"`
 	DatabaseID uuid.UUID `json:"databaseId" gorm:"column:database_id;type:uuid;not null"`
-	StorageID  uuid.UUID `json:"storageId"  gorm:"column:storage_id;type:uuid;not null"`
+	// SourceClusterID defaults to the database's current source cluster.
+	SourceClusterID uuid.UUID `json:"sourceClusterId" gorm:"column:source_cluster_id;type:uuid;not null"`
+	// StorageID, FileName and ManifestFileName describe the backup's copy.
+	StorageID uuid.UUID `json:"storageId" gorm:"-"`
 
 	TimelineID int `json:"timelineId" gorm:"column:timeline_id;type:int;not null"`
 
@@ -18,7 +21,7 @@ type PhysicalFullBackupSeed struct {
 	ErrorReason *string `json:"errorReason" gorm:"column:error_reason;type:text"`
 	FailMessage *string `json:"failMessage" gorm:"column:fail_message;type:text"`
 
-	FileName *string `json:"fileName" gorm:"column:file_name;type:text"`
+	FileName *string `json:"fileName" gorm:"-"`
 
 	StartLSN *string `json:"startLsn" gorm:"column:start_lsn;type:pg_lsn"`
 	StopLSN  *string `json:"stopLsn"  gorm:"column:stop_lsn;type:pg_lsn"`
@@ -33,7 +36,7 @@ type PhysicalFullBackupSeed struct {
 
 	Compression string `json:"compression" gorm:"column:compression;type:text;not null;default:'ZSTD'"`
 
-	ManifestFileName       *string `json:"manifestFileName" gorm:"column:manifest_file_name;type:text"`
+	ManifestFileName       *string `json:"manifestFileName" gorm:"-"`
 	ManifestEncryptionSalt *string `json:"-"                gorm:"column:manifest_encryption_salt;type:text"`
 	ManifestEncryptionIV   *string `json:"-"                gorm:"column:manifest_encryption_iv;type:text"`
 
@@ -45,6 +48,9 @@ func (a *App) InsertPhysicalFullBackup(tb testing.TB, seed PhysicalFullBackupSee
 	tb.Helper()
 	if seed.ID == uuid.Nil {
 		seed.ID = uuid.New()
+	}
+	if seed.SourceClusterID == uuid.Nil {
+		seed.SourceClusterID = a.getCurrentPhysicalSourceClusterID(tb, seed.DatabaseID)
 	}
 	if seed.TimelineID == 0 {
 		seed.TimelineID = 1
@@ -68,6 +74,12 @@ func (a *App) InsertPhysicalFullBackup(tb testing.TB, seed PhysicalFullBackupSee
 	}{PhysicalFullBackupSeed: seed, Kind: "FULL"}
 
 	a.insertPhysicalCatalogRow(tb, "backups_physical", &row)
+	a.markCurrentHistoryGeneration(tb, row.ID, row.DatabaseID)
 	seed = row.PhysicalFullBackupSeed
+	a.insertPhysicalBackupCopy(tb, physicalBackupCopySeed{
+		ID: seed.ID, DatabaseID: seed.DatabaseID, StorageID: seed.StorageID, Status: seed.Status,
+		FileName: seed.FileName, ManifestFileName: seed.ManifestFileName,
+	})
+
 	return seed
 }

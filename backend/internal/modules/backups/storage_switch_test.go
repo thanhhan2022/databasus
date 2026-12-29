@@ -3,6 +3,7 @@ package backups_test
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -39,6 +40,7 @@ func TestCurrentStorageCleanup(t *testing.T) {
 		saveLogicalBackupConfig(t, tm.owner, databaseID, storageA)
 		backup := insertLogicalBackupInStorage(t, tm, databaseID, storageA, "COMPLETED")
 
+		tm.app.WriteUnpublishedFile(t, storageA, "unclaimed")
 		first := acceptLogicalStorageSwitch(
 			t,
 			tm,
@@ -57,8 +59,11 @@ func TestCurrentStorageCleanup(t *testing.T) {
 		tm.app.RunJobPass(t, storageFileDeletionJobName)
 		assert.Zero(t, apptest.GetBackupConfig(t, tm.owner, databaseID).Cleanup.PendingFileCount)
 		assert.False(t, tm.app.IsLocalStorageFilePresent(t, backup.fileName))
+		require.True(t, tm.app.IsLocalStorageFilePresent(t, "unclaimed"))
+		tm.app.Clock.Advance(time.Minute)
+		tm.app.RunJobPass(t, storageFileDeletionJobName)
+		assert.False(t, tm.app.IsLocalStorageFilePresent(t, "unclaimed"))
 	})
-
 	t.Run(
 		"deletes old files from both original storages when two changes overlap with files published in the selected storage",
 		func(t *testing.T) {
@@ -76,7 +81,7 @@ func TestCurrentStorageCleanup(t *testing.T) {
 				tm,
 				logicalStorageSwitchSpec{DatabaseID: databaseID, StorageID: storageB.StorageID},
 			)
-			require.EqualValues(t, 2, first.Cleanup.PendingFileCount)
+			require.EqualValues(t, 1, first.Cleanup.PendingFileCount)
 			backupB := insertLogicalBackupInStorage(t, tm, databaseID, storageB.StorageID, "COMPLETED")
 
 			second := acceptLogicalStorageSwitch(
@@ -86,7 +91,7 @@ func TestCurrentStorageCleanup(t *testing.T) {
 			)
 			backupC := insertLogicalBackupInStorage(t, tm, databaseID, storageC.StorageID, "COMPLETED")
 
-			require.EqualValues(t, 4, second.Cleanup.PendingFileCount)
+			require.EqualValues(t, 2, second.Cleanup.PendingFileCount)
 			assert.Equal(t, second.Cleanup, apptest.GetBackupConfig(t, tm.owner, databaseID).Cleanup)
 			storageA.RequireFile(t, backupA.fileName)
 			storageB.RequireFile(t, backupB.fileName)
@@ -233,6 +238,7 @@ func TestStorageCleanupLifecycle(t *testing.T) {
 		tm := newTeam(t)
 		databaseID := tm.insertLogicalDatabase(t)
 		source := apptest.CreateStorageNamespace(t, tm.owner, tm.workspace.Id)
+		deletion := source.HoldNextDeletion(t, tm.owner, false)
 		targetID := tm.createLocalStorage(t)
 		saveLogicalBackupConfig(t, tm.owner, databaseID, source.StorageID)
 		backup := insertLogicalBackupInStorage(t, tm, databaseID, source.StorageID, "COMPLETED")
@@ -242,7 +248,7 @@ func TestStorageCleanupLifecycle(t *testing.T) {
 			logicalStorageSwitchSpec{DatabaseID: databaseID, StorageID: targetID},
 		)
 		require.Positive(t, accepted.Cleanup.PendingFileCount)
-		deletion := source.HoldNextDeletion(t, tm.owner, false)
+
 		completed := make(chan struct{})
 		go func() {
 			defer close(completed)
@@ -293,7 +299,7 @@ func TestStorageCleanupLifecycle(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, http.StatusNoContent, deleted.StatusCode(), "%s", deleted.Body)
 		currentConfig := apptest.GetBackupConfig(t, tm.owner, databaseID)
-		assert.Equal(t, &targetID, currentConfig.StorageId)
+		assert.Equal(t, &targetID, apptest.GetPrimaryStorageID(currentConfig))
 		assert.Zero(t, currentConfig.Cleanup.PendingFileCount)
 		assert.Zero(t, currentConfig.Cleanup.FailedFileCount)
 		assert.True(t, tm.app.IsLocalStorageFilePresent(t, backup.fileName))

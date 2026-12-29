@@ -6,12 +6,14 @@ import { useTranslation } from 'react-i18next';
 import { useIsMobile, useScreenHeight } from '@/shared/hooks';
 import { getWebsitePageUrl, useLocale } from '@/shared/i18n';
 import { LanguageThemeControlComponent } from '@/shared/ui';
+import { CommunityMenuComponent } from '@/shared/ui/CommunityMenuComponent';
 import { StarButtonComponent } from '@/shared/ui/StarButtonComponent';
 
 interface Props {
   workspaceSelector: ReactNode;
   sidebar: ReactNode;
   auxiliary?: ReactNode;
+  footer?: ReactNode;
   children: ReactNode;
   isSidebarOpen: boolean;
   onOpenSidebar: () => void;
@@ -21,6 +23,7 @@ export const AppShell = ({
   workspaceSelector,
   sidebar,
   auxiliary,
+  footer,
   children,
   isSidebarOpen,
   onOpenSidebar,
@@ -54,14 +57,7 @@ export const AppShell = ({
             >
               {t('app.navigation.docs')}
             </a>
-            <a
-              className="font-normal !text-content"
-              href="https://t.me/databasus_community"
-              target="_blank"
-              rel="noreferrer"
-            >
-              {t('app.navigation.community')}
-            </a>
+            <CommunityMenuComponent targetClassName="font-normal !text-content" />
             {auxiliary}
             <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
               <StarButtonComponent />
@@ -82,9 +78,19 @@ export const AppShell = ({
         )}
       </header>
       <div className="relative flex min-h-0 min-w-0 flex-1 gap-2 md:gap-3">
-        {sidebar}
+        <div
+          className={
+            isMobile
+              ? 'contents'
+              : '-mb-3 flex min-w-[60px] shrink-0 flex-col rounded-t bg-surface pb-3 shadow'
+          }
+        >
+          {sidebar}
+          {!isMobile && footer}
+        </div>
         <main className="flex min-h-0 min-w-0 flex-1 flex-col">{children}</main>
       </div>
+      {isMobile && footer}
     </div>
   );
 };

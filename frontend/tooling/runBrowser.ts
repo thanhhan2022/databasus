@@ -19,13 +19,17 @@ export const runBrowser = async ({
   args,
   architecture = process.arch,
   isCi = Boolean(process.env.CI),
-  processorCount = availableParallelism(),
+  processorCount = process.platform === 'win32'
+    ? Math.min(availableParallelism(), 4)
+    : availableParallelism(),
+  docker = ['docker'],
 }: {
   frontendRoot: string;
   args: string[];
   architecture?: string;
   isCi?: boolean;
   processorCount?: number;
+  docker?: [string, ...string[]];
 }): Promise<number> => {
   if (!args.includes('--project=ui')) throw new Error('Select exactly --project=ui.');
   const isUpdatingReferences = args.includes('--update-references');
@@ -56,6 +60,12 @@ export const runBrowser = async ({
     throw new Error(`Unsupported browser architecture: ${architecture}`);
   const platform = `linux/${architecture === 'x64' ? 'amd64' : 'arm64'}`;
   const workerCount = isCi ? CI_WORKER_COUNT : getLocalWorkerCount(processorCount);
+  // The self-checks prove the runner and its harness, not the selected scenarios, so one shard of a
+  // split run is enough; CI runs them in the first shard of each architecture.
+  const isRunningSelfChecks = (shardParts?.[1] ?? '1') === '1';
+  const suiteCommand = isRunningSelfChecks
+    ? 'node tooling/verifyBrowserShardExecution.ts && node tooling/browserInside.ts'
+    : 'node tooling/browserInside.ts';
 
   const environment = JSON.parse(
     await readFile(join(frontendRoot, 'browser/environment.json'), 'utf8'),
@@ -94,6 +104,7 @@ export const runBrowser = async ({
     isInterrupted = true;
     controller.abort();
   };
+  if (process.platform === 'win32') process.on('SIGBREAK', interrupt);
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
 
@@ -108,8 +119,9 @@ export const runBrowser = async ({
       await cp(join(frontendRoot, '../tools/pnpm', input), join(context, 'pnpm-bootstrap', input));
 
     const built = await runChild(
-      'docker',
+      docker[0],
       [
+        ...docker.slice(1),
         'build',
         '--platform',
         platform,
@@ -144,9 +156,18 @@ export const runBrowser = async ({
         `Browser environment: ${environment.playwrightImage}; Node ${environment.nodeVersion}; pnpm ${environment.pnpmVersion}; run ${runId}`,
       );
 
+      const mountRoot =
+        process.platform === 'win32' &&
+        process.env.COMPOSE_CONVERT_WINDOWS_PATHS === '1' &&
+        docker[0] === 'docker'
+          ? temporaryRoot
+              .replace(/^([a-zA-Z]):/, (_, drive: string) => '/' + drive.toLowerCase())
+              .replaceAll('\\', '/')
+          : temporaryRoot;
       const status = await runChild(
-        'docker',
+        docker[0],
         [
+          ...docker.slice(1),
           'run',
           '--rm',
           '--init',
@@ -158,7 +179,11 @@ export const runBrowser = async ({
           '--user',
           `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
           '--volume',
-          `${temporaryRoot}:/work:Z`,
+          `${mountRoot}:/work:Z`,
+          '--tmpfs',
+          '/work/frontend/node_modules:exec,mode=1777',
+          '--tmpfs',
+          '/work/frontend/dist:mode=1777',
           '--workdir',
           '/work/frontend',
           '--env',
@@ -171,10 +196,12 @@ export const runBrowser = async ({
           `BROWSER_SHARD=${shard ?? ''}`,
           '--env',
           `BROWSER_WORKERS=${workerCount}`,
+          '--env',
+          `BROWSER_SELF_CHECKS=${isRunningSelfChecks ? '1' : '0'}`,
           image,
           'sh',
           '-c',
-          'cp -a /opt/dependencies/node_modules ./node_modules && node tooling/verifyBrowserShardExecution.ts && node tooling/browserInside.ts',
+          `cp -R /opt/dependencies/node_modules/. ./node_modules/ && ${suiteCommand}`,
         ],
         { signal: controller.signal },
       );
@@ -189,7 +216,7 @@ export const runBrowser = async ({
     else operationError = error;
   } finally {
     try {
-      const removed = await runChild('docker', ['rm', '--force', container]);
+      const removed = await runChild(docker[0], [...docker.slice(1), 'rm', '--force', container]);
       if (removed)
         operationError ??= new Error(`Could not remove owned browser container: ${container}`);
     } catch (error) {
@@ -211,6 +238,7 @@ export const runBrowser = async ({
       operationError ??= error;
     }
 
+    if (process.platform === 'win32') process.off('SIGBREAK', interrupt);
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', interrupt);
   }

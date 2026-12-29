@@ -3,8 +3,6 @@ package timelines
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +18,7 @@ import (
 	"databasus-backend/internal/lib/database"
 	"databasus-backend/internal/modules/backups/internal/config"
 	"databasus-backend/internal/modules/backups/internal/physical/catalog"
+	"databasus-backend/internal/modules/backups/internal/storagewriteincidents"
 	"databasus-backend/internal/modules/databases"
 	"databasus-backend/internal/modules/storages"
 )
@@ -27,18 +26,25 @@ import (
 type HistoryUploadSpec struct {
 	Publication config.PublicationFence
 	TimelineID  int
-	FileStore   storages.Module
-	Clock       clock.Source
-	Transactor  *database.Transactor
-	SourceDB    databases.PostgresqlPhysicalConnectionSettings
-	StorageID   uuid.UUID
-	HistoryRepo *catalog.WalHistoryRepository
-	Encryption  catalog.BackupEncryption
-	MasterKey   *crypto.MasterKey
-	Logger      *slog.Logger
+	// SourceClusterID is the source cluster the history is published into: the one the source answers for.
+	SourceClusterID uuid.UUID
+	FileStore       storages.Module
+	Clock           clock.Source
+	Transactor      *database.Transactor
+	SourceDB        databases.PostgresqlPhysicalConnectionSettings
+	StorageID       uuid.UUID
+	// ConfigStorageID is the selection of StorageID in the config's list.
+	ConfigStorageID uuid.UUID
+	HistoryRepo     *catalog.WalHistoryRepository
+	Copies          *catalog.Copies
+	Encryption      catalog.BackupEncryption
+	MasterKey       *crypto.MasterKey
+	// WriteIncidents counts the uploads the storage refuses and accepts.
+	WriteIncidents *storagewriteincidents.Service
+	Logger         *slog.Logger
 }
 
-// Idempotent on (database_id, timeline_id) through the UNIQUE constraint: a
+// Idempotent on (source_cluster_id, timeline_id) through the UNIQUE constraint: a
 // duplicate insert returns the existing row instead of an error.
 func UploadHistoryFile(
 	ctx context.Context,
@@ -71,14 +77,7 @@ func UploadHistoryFile(
 	}
 
 	if existing != nil {
-		logger.DebugContext(
-			ctx,
-			"history file already in catalog",
-			slog.Any("database_id", databaseID),
-			slog.Any("timeline_id", timelineID),
-		)
-
-		return existing, nil
+		return reconcilePublishedHistory(ctx, spec, existing, history.Fork)
 	}
 
 	historyFilename := history.Filename
@@ -89,7 +88,7 @@ func UploadHistoryFile(
 	// timeline writes a different object than the one a pending cleanup owns.
 	storageObjectName := fmt.Sprintf("%s-HIST-tl%d-%s.history.zst", databaseID, timelineID, historyFileID)
 
-	artifactReader, encryptionSalt, encryptionIV, err := buildHistoryArtifactReader(historyArtifactSpec{
+	artifactReader, err := buildHistoryArtifactReader(historyArtifactSpec{
 		Body: body, Encryption: encryption, MasterKey: masterKey, HistoryFileID: historyFileID,
 	})
 	if err != nil {
@@ -97,19 +96,39 @@ func UploadHistoryFile(
 	}
 
 	artifactReference := storages.StoredFileReference{StorageID: storageID, FileName: storageObjectName}
-	sidecarFilename := storageObjectName + catalog.MetadataSuffix
-	sidecarReference := storages.StoredFileReference{StorageID: storageID, FileName: sidecarFilename}
+	artifactReceipt, err := spec.FileStore.WriteSelectedFile(
+		ctx,
+		storages.SelectedFile{
+			Reference: artifactReference,
+			Selection: spec.Publication.Publication.GetWriteSelection(),
+		},
+		artifactReader,
+	)
+	pendingID := artifactReceipt.PendingDeletionID
+	if registered, ok := errors.AsType[*storages.RegisteredWriteError](err); ok {
+		pendingID = registered.PendingDeletionID
+	}
+	if err != nil {
+		defer logger.DebugContext(
+			ctx,
+			"upload attempt failed",
+			slog.String("file_name", storageObjectName),
+			slog.Any("error", err),
+		)
+	}
+
 	hasPublishedHistory := false
 	defer func() {
-		if hasPublishedHistory {
+		if hasPublishedHistory || pendingID == uuid.Nil {
 			return
 		}
 
 		discardCtx := context.WithoutCancel(ctx)
 		if discardErr := spec.Transactor.Transaction(discardCtx, func(ctx context.Context) error {
 			return spec.FileStore.RequestDiscardedFileDeletions(ctx, storages.DiscardedFiles{
-				DatabaseID: databaseID,
-				References: []storages.StoredFileReference{artifactReference, sidecarReference},
+				PendingDeletionID: pendingID,
+				DatabaseID:        databaseID,
+				References:        []storages.StoredFileReference{artifactReference},
 			})
 		}); discardErr != nil {
 			logger.WarnContext(discardCtx, "failed to discard a history upload",
@@ -117,44 +136,34 @@ func UploadHistoryFile(
 		}
 	}()
 
-	artifactReceipt, err := spec.FileStore.WriteFile(ctx, artifactReference, artifactReader)
 	if err != nil {
+		if ctx.Err() == nil {
+			failure := storagewriteincidents.WriteFailure{
+				Selection: spec.Publication.Publication.GetWriteSelection(),
+				Kind:      storagewriteincidents.WriteKindTimelineHistory,
+				Cause:     err,
+			}
+			if _, failureErr := spec.WriteIncidents.RecordWriteFailure(ctx, failure); failureErr != nil {
+				return nil, fmt.Errorf("upload history artifact: %w", failureErr)
+			}
+		}
+
 		return nil, fmt.Errorf("upload history artifact: %w", err)
 	}
 
 	compressedSizeBytes := artifactReader.Size()
 
-	sidecar := catalog.WalHistoryMetadata{
-		WalHistoryFileID:    historyFileID,
-		DatabaseID:          databaseID,
-		TimelineID:          timelineID,
-		HistoryFilename:     historyFilename,
-		CompressedSizeBytes: compressedSizeBytes,
-		Encryption:          encryption,
-		EncryptionSalt:      encryptionSalt,
-		EncryptionIV:        encryptionIV,
-		CreatedAt:           spec.Clock.Now(),
-	}
-
-	sidecarBytes, err := json.Marshal(sidecar)
-	if err != nil {
-		return nil, fmt.Errorf("marshal history sidecar: %w", err)
-	}
-
-	sidecarReceipt, err := spec.FileStore.WriteFile(ctx, sidecarReference, bytes.NewReader(sidecarBytes))
-	if err != nil {
-		return nil, fmt.Errorf("upload history sidecar: %w", err)
-	}
-
 	row := &catalog.WalHistoryFile{
 		ID:               historyFileID,
 		DatabaseID:       databaseID,
-		StorageID:        storageID,
+		SourceClusterID:  spec.SourceClusterID,
 		TimelineID:       timelineID,
-		FileName:         storageObjectName,
 		HistoryFilename:  historyFilename,
+		ParentTimelineID: &history.Fork.ParentTimelineID,
+		ForkLSN:          &history.Fork.ForkLSN,
+		IsConflicting:    false,
 		CompressedSizeMb: float64(compressedSizeBytes) / (1024 * 1024),
-		CreatedAt:        sidecar.CreatedAt,
+		CreatedAt:        spec.Clock.Now(),
 	}
 
 	err = spec.Transactor.Transaction(ctx, func(ctx context.Context) error {
@@ -162,13 +171,28 @@ func UploadHistoryFile(
 			return err
 		}
 
-		if insertErr := historyRepo.Insert(ctx, row, spec.Clock.Now()); insertErr != nil {
+		publishedAt := spec.Clock.Now()
+		if insertErr := historyRepo.Insert(ctx, row, publishedAt); insertErr != nil {
 			return insertErr
 		}
 
-		return spec.FileStore.ConfirmFileWrites(ctx, []storages.WriteReceipt{
-			artifactReceipt, sidecarReceipt,
-		})
+		if insertErr := spec.Copies.WalHistoryFiles.Insert(ctx, &catalog.WalHistoryFileCopy{
+			WalHistoryFileID: historyFileID, StorageID: storageID, ConfigStorageID: spec.ConfigStorageID,
+			FileName: storageObjectName, Status: catalog.CopyStatusStored, NextAttemptAt: publishedAt,
+			StoredAt: &publishedAt, CreatedAt: publishedAt,
+		}); insertErr != nil {
+			return insertErr
+		}
+
+		if planErr := spec.Copies.WalHistoryFiles.PlanInListedStorages(
+			ctx,
+			historyFileID,
+			publishedAt,
+		); planErr != nil {
+			return planErr
+		}
+
+		return spec.FileStore.ConfirmFileWrites(ctx, []storages.WriteReceipt{artifactReceipt})
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -180,19 +204,64 @@ func UploadHistoryFile(
 			)
 
 			existing, lookupErr := findPublishedHistory(ctx, spec)
-			if lookupErr == nil && existing == nil {
-				lookupErr = ErrHistoryPublicationMissing
+			if lookupErr != nil {
+				return nil, lookupErr
 			}
 
-			return existing, lookupErr
+			if existing == nil {
+				return nil, ErrHistoryPublicationMissing
+			}
+
+			return reconcilePublishedHistory(ctx, spec, existing, history.Fork)
 		}
 
 		return nil, fmt.Errorf("insert history row: %w", err)
 	}
 
 	hasPublishedHistory = true
+	spec.Copies.DeliveryWake.Wake()
+	spec.WriteIncidents.RecordWriteSuccess(ctx, spec.ConfigStorageID)
 
 	return row, nil
+}
+
+// reconcilePublishedHistory compares a fresh verified history with the row already published for
+// its timeline. A row without a fork point predates fork points and is reused as it is. A row whose
+// fork point differs, as when a cluster restored from a backup reuses the timeline number on another
+// branch, is marked conflicting for good, so no line crosses it.
+func reconcilePublishedHistory(
+	ctx context.Context,
+	spec HistoryUploadSpec,
+	published *catalog.WalHistoryFile,
+	fork pgphysical.TimelineFork,
+) (*catalog.WalHistoryFile, error) {
+	isLegacy := published.ParentTimelineID == nil || published.ForkLSN == nil
+	isMatching := !isLegacy && *published.ParentTimelineID == fork.ParentTimelineID &&
+		*published.ForkLSN == fork.ForkLSN
+	if isLegacy || isMatching || published.IsConflicting {
+		spec.Logger.DebugContext(
+			ctx,
+			"history file already in catalog",
+			slog.Any("database_id", spec.SourceDB.DatabaseID),
+			slog.Any("timeline_id", spec.TimelineID),
+		)
+
+		return published, nil
+	}
+
+	if err := spec.HistoryRepo.MarkConflicting(ctx, published.ID); err != nil {
+		return nil, fmt.Errorf("mark conflicting history: %w", err)
+	}
+	published.IsConflicting = true
+
+	spec.Logger.WarnContext(
+		ctx,
+		"timeline history conflicts with the published history; its fork point will not be crossed",
+		slog.Any("database_id", spec.SourceDB.DatabaseID),
+		slog.Any("timeline_id", spec.TimelineID),
+	)
+
+	return published, nil
 }
 
 type historyArtifactSpec struct {
@@ -202,38 +271,34 @@ type historyArtifactSpec struct {
 	HistoryFileID uuid.UUID
 }
 
-// Timeline history is small enough to compress in memory before uploading.
-func buildHistoryArtifactReader(spec historyArtifactSpec) (*bytes.Reader, string, string, error) {
+// Timeline history is small enough to compress in memory before uploading. An encrypted file carries
+// its salt and nonce in the header it starts with, which is how a restore finds them.
+func buildHistoryArtifactReader(spec historyArtifactSpec) (*bytes.Reader, error) {
 	compressed, err := compressZstd(spec.Body)
 	if err != nil {
-		return nil, "", "", err
+		return nil, err
 	}
 
 	if spec.Encryption != catalog.BackupEncryptionEncrypted {
-		return bytes.NewReader(compressed), "", "", nil
+		return bytes.NewReader(compressed), nil
 	}
 
 	var encBuf bytes.Buffer
 
-	encryptingWriter, header, err := crypto.NewEncryptingWriter(&encBuf, spec.MasterKey, spec.HistoryFileID)
+	encryptingWriter, _, err := crypto.NewEncryptingWriter(&encBuf, spec.MasterKey, spec.HistoryFileID)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("setup history encryption: %w", err)
+		return nil, fmt.Errorf("setup history encryption: %w", err)
 	}
 
 	if _, err := encryptingWriter.Write(compressed); err != nil {
-		return nil, "", "", fmt.Errorf("encrypt history body: %w", err)
+		return nil, fmt.Errorf("encrypt history body: %w", err)
 	}
 
 	if err := encryptingWriter.Close(); err != nil {
-		return nil, "", "", fmt.Errorf("close history encryption writer: %w", err)
+		return nil, fmt.Errorf("close history encryption writer: %w", err)
 	}
 
-	encryptedBytes := encBuf.Bytes()
-
-	salt := base64.StdEncoding.EncodeToString(header.Salt)
-	iv := base64.StdEncoding.EncodeToString(header.Nonce)
-
-	return bytes.NewReader(encryptedBytes), salt, iv, nil
+	return bytes.NewReader(encBuf.Bytes()), nil
 }
 
 func compressZstd(input []byte) ([]byte, error) {
@@ -270,16 +335,9 @@ func findPublishedHistory(ctx context.Context, spec HistoryUploadSpec) (*catalog
 		}
 
 		var err error
-		history, _, err = spec.HistoryRepo.FindByDatabaseTimeline(ctx, spec.SourceDB.DatabaseID, spec.TimelineID)
-		if err != nil {
-			return err
-		}
+		history, _, err = spec.HistoryRepo.FindBySourceClusterTimeline(ctx, spec.SourceClusterID, spec.TimelineID)
 
-		if history != nil && history.StorageID != spec.StorageID {
-			return config.ErrStaleStoragePublication
-		}
-
-		return nil
+		return err
 	})
 
 	return history, err

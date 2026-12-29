@@ -73,6 +73,39 @@ func (tm Team) UpdateDatabaseSettings(t *testing.T, database apiclient.Database,
 	return *response.JSON200
 }
 
+func (tm Team) GetDatabase(t *testing.T, databaseID uuid.UUID) apiclient.Database {
+	t.Helper()
+
+	response, err := tm.Owner.Client.GetDatabaseWithResponse(t.Context(), databaseID)
+	requireStatus(t, "get the database", err, http.StatusOK, response.StatusCode(), response.Body)
+
+	return *response.JSON200
+}
+
+func (tm Team) ListAuthorlessAuditMessages(t *testing.T) []string {
+	t.Helper()
+
+	limit := 100
+
+	response, err := tm.Owner.Client.ListAuditEventsWithResponse(t.Context(), &apiclient.ListAuditEventsParams{
+		WorkspaceId:  &tm.Workspace.Id,
+		AuthorUserId: nil,
+		Limit:        &limit,
+		After:        nil,
+	})
+	requireStatus(t, "list the audit events", err, http.StatusOK, response.StatusCode(), response.Body)
+
+	var authorlessMessages []string
+
+	for _, auditEvent := range response.JSON200.Items {
+		if auditEvent.Author == nil {
+			authorlessMessages = append(authorlessMessages, auditEvent.Message)
+		}
+	}
+
+	return authorlessMessages
+}
+
 // CreateLimitedUser creates a limited user on the server of the saved database, whose stored secrets
 // fill the ones its returned settings leave out.
 func (tm Team) CreateLimitedUser(t *testing.T, database apiclient.Database) apiclient.LimitedUser {
@@ -98,12 +131,23 @@ func (tm Team) EnableBackups(
 ) {
 	t.Helper()
 
+	tm.EnableBackupsIntoStorages(t, databaseID, []uuid.UUID{storageID}, encryption)
+}
+
+func (tm Team) EnableBackupsIntoStorages(
+	t *testing.T,
+	databaseID uuid.UUID,
+	storageIDs []uuid.UUID,
+	encryption apiclient.BackupEncryption,
+) {
+	t.Helper()
+
 	readConfig := apptest.GetBackupConfig(t, tm.Owner, databaseID)
 
 	response, err := tm.Owner.Client.UpdateBackupConfigWithResponse(t.Context(), databaseID,
 		apiclient.BackupConfigInput{
 			IsBackupsEnabled: true,
-			StorageId:        &storageID,
+			Storages:         apptest.ToStorageInputs(storageIDs...),
 			Encryption:       encryption,
 			Settings:         readConfig.Settings,
 		})
@@ -167,23 +211,21 @@ func (tm Team) BackUp(
 	return completedBackup
 }
 
-// RestoreVersionCheck names a backup, the table holding its database's recorded server version and
-// a reachable target whose server runs TargetVersion.
+// RestoreVersionCheck writes TargetVersion and NewerVersion the way the engine records versions.
 type RestoreVersionCheck struct {
-	DatabaseID    uuid.UUID
 	BackupID      uuid.UUID
-	SettingsTable string
 	Target        apiclient.RestoreTarget
 	TargetVersion string
+	NewerVersion  string
 }
 
-// RequireRestoreVersionCheck rewrites the recorded version by SQL, because the API records only
+// RequireRestoreVersionCheck rewrites the backup's version by SQL, because a backup records only
 // versions the server really reported.
 func (tm Team) RequireRestoreVersionCheck(t *testing.T, check RestoreVersionCheck) {
 	t.Helper()
 
-	t.Run("returns the comparison error when the backup's recorded version cannot be parsed", func(t *testing.T) {
-		tm.setRecordedVersion(t, check, "not-a-version")
+	t.Run("returns the comparison error when the backup's version cannot be parsed", func(t *testing.T) {
+		tm.setBackupVersion(t, check.BackupID, "not-a-version")
 
 		response, err := tm.Owner.Client.StartRestoreWithResponse(t.Context(), apiclient.RestoreStart{
 			BackupId: check.BackupID,
@@ -193,13 +235,11 @@ func (tm Team) RequireRestoreVersionCheck(t *testing.T, check RestoreVersionChec
 		requireStatus(t, "start the restore", err, http.StatusInternalServerError, response.StatusCode(), response.Body)
 		assert.Contains(t, string(response.Body), string(apiclient.ProblemCodeInternal))
 		assert.NotContains(t, string(response.Body), "lower than")
-		assert.Zero(t, tm.countRestores(t, check.BackupID))
+		assert.Zero(t, tm.CountRestores(t, check.BackupID))
 	})
 
 	t.Run("returns 400 invalid_request when the target is older", func(t *testing.T) {
-		const newerVersion = "99.0"
-
-		tm.setRecordedVersion(t, check, newerVersion)
+		tm.setBackupVersion(t, check.BackupID, check.NewerVersion)
 
 		response, err := tm.Owner.Client.StartRestoreWithResponse(t.Context(), apiclient.RestoreStart{
 			BackupId: check.BackupID,
@@ -208,14 +248,13 @@ func (tm Team) RequireRestoreVersionCheck(t *testing.T, check RestoreVersionChec
 
 		requireStatus(t, "start the restore", err, http.StatusBadRequest, response.StatusCode(), response.Body)
 		assert.Contains(t, string(response.Body), string(apiclient.ProblemCodeInvalidRequest))
-		assert.Contains(t, string(response.Body), newerVersion)
+		assert.Contains(t, string(response.Body), check.NewerVersion)
 		assert.Contains(t, string(response.Body), check.TargetVersion)
-		assert.Zero(t, tm.countRestores(t, check.BackupID))
+		assert.Zero(t, tm.CountRestores(t, check.BackupID))
 	})
 }
 
-// Restore restores the backup into the target and fails the test unless the restore completes.
-func (tm Team) Restore(t *testing.T, backupID uuid.UUID, target apiclient.RestoreTarget) apiclient.Restore {
+func (tm Team) RestoreAndWait(t *testing.T, backupID uuid.UUID, target apiclient.RestoreTarget) apiclient.Restore {
 	t.Helper()
 
 	response, err := tm.Owner.Client.StartRestoreWithResponse(t.Context(), apiclient.RestoreStart{
@@ -245,6 +284,13 @@ func (tm Team) Restore(t *testing.T, backupID uuid.UUID, target apiclient.Restor
 		return nil
 	})
 
+	return finishedRestore
+}
+
+func (tm Team) Restore(t *testing.T, backupID uuid.UUID, target apiclient.RestoreTarget) apiclient.Restore {
+	t.Helper()
+
+	finishedRestore := tm.RestoreAndWait(t, backupID, target)
 	if finishedRestore.Status != apiclient.RestoreStatusCOMPLETED {
 		t.Fatalf("restore reached %s instead of completing: %s",
 			finishedRestore.Status, getValueOrUnknown(finishedRestore.FailMessage))
@@ -255,21 +301,10 @@ func (tm Team) Restore(t *testing.T, backupID uuid.UUID, target apiclient.Restor
 
 // RequireBackupSizeMatchesDownload pins issue #691: the download announced a length taken from the
 // recorded size, so a size that disagreed with the file announced bytes the download never sent.
-func (tm Team) RequireBackupSizeMatchesDownload(t *testing.T, backup apiclient.LogicalBackup) {
+func (tm Team) RequireBackupSizeMatchesDownload(t *testing.T, backup apiclient.LogicalBackup) []byte {
 	t.Helper()
 
-	tokenResponse, err := tm.Owner.Client.CreateDownloadTokenWithResponse(t.Context(),
-		apiclient.DownloadTokenCreate{BackupId: backup.Id})
-	requireStatus(t, "create a download token", err, http.StatusCreated, tokenResponse.StatusCode(),
-		tokenResponse.Body)
-
-	downloadResponse, err := tm.Owner.Client.DownloadLogicalBackupWithResponse(t.Context(), backup.Id,
-		&apiclient.DownloadLogicalBackupParams{Token: tokenResponse.JSON201.Token},
-		func(_ context.Context, request *http.Request) error {
-			request.Header.Set("Accept-Encoding", "identity")
-			return nil
-		})
-	requireStatus(t, "download the backup", err, http.StatusOK, downloadResponse.StatusCode(), downloadResponse.Body)
+	downloadResponse := tm.downloadBackup(t, backup.Id)
 
 	downloadedBytes := int64(len(downloadResponse.Body))
 	announcedLength := downloadResponse.HTTPResponse.ContentLength
@@ -282,11 +317,20 @@ func (tm Team) RequireBackupSizeMatchesDownload(t *testing.T, backup apiclient.L
 	if math.Abs(downloadedSizeMb-backup.SizeMb) > sizeToleranceMb {
 		t.Fatalf("the backup records %f MB and the download delivers %f MB", backup.SizeMb, downloadedSizeMb)
 	}
+
+	return downloadResponse.Body
+}
+
+// DownloadBackup returns the stored file of the backup as the download serves it.
+func (tm Team) DownloadBackup(t *testing.T, backupID uuid.UUID) []byte {
+	t.Helper()
+
+	return tm.downloadBackup(t, backupID).Body
 }
 
 // RequireBackupFailsWithoutHanging pins issue #582: a backup whose upload fails must end FAILED with a
 // message instead of hanging.
-func (tm Team) RequireBackupFailsWithoutHanging(t *testing.T, databaseID uuid.UUID) {
+func (tm Team) RequireBackupFailsWithoutHanging(t *testing.T, databaseID uuid.UUID) apiclient.LogicalBackup {
 	t.Helper()
 
 	tm.EnableBackups(t, databaseID, tm.createMissingBucketStorage(t), apiclient.BackupEncryptionNONE)
@@ -300,6 +344,8 @@ func (tm Team) RequireBackupFailsWithoutHanging(t *testing.T, databaseID uuid.UU
 	if failedBackup.FailMessage == nil {
 		t.Fatal("a failed backup must carry the upload error")
 	}
+
+	return failedBackup
 }
 
 // GetTimescaledbVersion reads the TimescaleDB version the backup recorded, which the API does not
@@ -314,24 +360,39 @@ func (tm Team) GetTimescaledbVersion(t *testing.T, backupID uuid.UUID) string {
 	return timescaledbVersion
 }
 
-func (tm Team) setRecordedVersion(t *testing.T, check RestoreVersionCheck, version string) {
-	t.Helper()
-
-	tm.App.ExecuteSQL(
-		t,
-		"UPDATE "+check.SettingsTable+" SET version = ? WHERE database_id = ?",
-		version,
-		check.DatabaseID,
-	)
-}
-
-func (tm Team) countRestores(t *testing.T, backupID uuid.UUID) int64 {
+// CountRestores reads the rows directly, so a test can show that a refused start stored none.
+func (tm Team) CountRestores(t *testing.T, backupID uuid.UUID) int64 {
 	t.Helper()
 
 	var restoreCount int64
 	tm.App.QuerySQL(t, &restoreCount, "SELECT count(*) FROM backups_restores WHERE backup_id = ?", backupID)
 
 	return restoreCount
+}
+
+func (tm Team) downloadBackup(t *testing.T, backupID uuid.UUID) *apiclient.DownloadLogicalBackupResponse {
+	t.Helper()
+
+	tokenResponse, err := tm.Owner.Client.CreateDownloadTokenWithResponse(t.Context(),
+		apiclient.DownloadTokenCreate{BackupId: backupID})
+	requireStatus(t, "create a download token", err, http.StatusCreated, tokenResponse.StatusCode(),
+		tokenResponse.Body)
+
+	downloadResponse, err := tm.Owner.Client.DownloadLogicalBackupWithResponse(t.Context(), backupID,
+		&apiclient.DownloadLogicalBackupParams{Token: tokenResponse.JSON201.Token},
+		func(_ context.Context, request *http.Request) error {
+			request.Header.Set("Accept-Encoding", "identity")
+			return nil
+		})
+	requireStatus(t, "download the backup", err, http.StatusOK, downloadResponse.StatusCode(), downloadResponse.Body)
+
+	return downloadResponse
+}
+
+func (tm Team) setBackupVersion(t *testing.T, backupID uuid.UUID, version string) {
+	t.Helper()
+
+	tm.App.ExecuteSQL(t, "UPDATE backups_logical SET database_version = ? WHERE id = ?", version, backupID)
 }
 
 // createMissingBucketStorage creates an S3 storage on a reachable MinIO whose bucket does not exist,

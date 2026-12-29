@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"databasus-backend/internal/lib/config"
+	"databasus-backend/internal/lib/testfiles"
 )
 
 func readLogFileRecords(t *testing.T, logPath string) []map[string]any {
@@ -42,7 +43,7 @@ func Test_BuildSinks_WithFileEnabled_AuditRecordReachesDiskAtErrorLevel(t *testi
 	assembledSinks := buildSinks(t.Context(), settings{
 		level: slog.LevelError,
 		file:  logFileSettings{isEnabled: true, path: logPath},
-	})
+	}, os.Stdout)
 	require.Empty(t, assembledSinks.failures)
 	require.Len(t, assembledSinks.handlers, 2, "stdout plus file")
 	require.Len(t, assembledSinks.shutdowns, 1)
@@ -72,7 +73,7 @@ func Test_BuildSinks_WithFileEnabled_RedactsBeforeTouchingDisk(t *testing.T) {
 	assembledSinks := buildSinks(t.Context(), settings{
 		level: slog.LevelInfo,
 		file:  logFileSettings{isEnabled: true, path: logPath},
-	})
+	}, os.Stdout)
 	require.Empty(t, assembledSinks.failures)
 
 	level := new(slog.LevelVar)
@@ -93,7 +94,7 @@ func Test_BuildSinks_WithFileEnabled_RedactsBeforeTouchingDisk(t *testing.T) {
 }
 
 func Test_BuildSinks_WhenFileIsDisabled_OnlyStdoutSinkIsBuilt(t *testing.T) {
-	assembledSinks := buildSinks(t.Context(), settings{level: slog.LevelInfo})
+	assembledSinks := buildSinks(t.Context(), settings{level: slog.LevelInfo}, os.Stdout)
 
 	assert.Len(t, assembledSinks.handlers, 1)
 	assert.Empty(t, assembledSinks.shutdowns)
@@ -108,7 +109,8 @@ func Test_BuildSinks_WhenLogFileCannotBeOpened_ReportsFailureAndKeepsStdout(t *t
 	}
 
 	blockedRoot := filepath.Join(t.TempDir(), "blocked")
-	require.NoError(t, os.Mkdir(blockedRoot, 0o500))
+	require.NoError(t, os.Mkdir(blockedRoot, 0o700))
+	testfiles.RefuseNewFiles(t, blockedRoot)
 
 	assembledSinks := buildSinks(t.Context(), settings{
 		level: slog.LevelInfo,
@@ -116,7 +118,7 @@ func Test_BuildSinks_WhenLogFileCannotBeOpened_ReportsFailureAndKeepsStdout(t *t
 			isEnabled: true,
 			path:      filepath.Join(blockedRoot, "nested", "databasus.log"),
 		},
-	})
+	}, os.Stdout)
 
 	assert.Len(t, assembledSinks.handlers, 1, "stdout survives")
 	require.Len(t, assembledSinks.failures, 1)
@@ -130,7 +132,7 @@ func TestNew(t *testing.T) {
 	t.Run("returns an error naming the variable with a malformed export endpoint", func(t *testing.T) {
 		t.Parallel()
 
-		_, err := New(t.Context(), config.Config{OpenTelemetryURL: "victorialogs:9428"})
+		_, err := New(t.Context(), config.Config{OpenTelemetryURL: "victorialogs:9428"}, os.Stdout)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "OPEN_TELEMETRY_URL")
@@ -141,7 +143,7 @@ func TestNew(t *testing.T) {
 
 		logPath := filepath.Join(t.TempDir(), "databasus.log")
 
-		logging, err := New(t.Context(), config.Config{LogFilePath: logPath})
+		logging, err := New(t.Context(), config.Config{LogFilePath: logPath}, os.Stdout)
 		require.NoError(t, err)
 
 		logging.GetLogger().InfoContext(t.Context(), "backup finished", slog.String("database_id", "db-42"))

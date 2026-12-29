@@ -7,6 +7,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -52,6 +53,10 @@ type Location struct {
 }
 
 type FileAccess struct {
+	HasRequestedLock  bool
+	PreparedSizeBytes *int64
+	RecordDeadline    func(context.Context, time.Time) error
+	Checkpoint        CleanupCheckpoint
 	Location
 	FileName string
 	Logger   *slog.Logger
@@ -65,11 +70,21 @@ type SettingsRepository interface {
 	ListByStorageIDs(ctx context.Context, storageIDs []uuid.UUID) (map[uuid.UUID]Settings, error)
 }
 
-// LocalFolders are the folders a local storage writes through: a file is staged in TempFolder and
-// moved into DataFolder once it is complete.
+// ExclusiveWriter registers after creating the destination, so a planned name alone never authorizes deletion.
+type ExclusiveWriter interface {
+	SaveNewFile(context.Context, FileAccess, NewFile) error
+}
+
+type NewFile struct {
+	Content  io.Reader
+	Register func() error
+}
+
+// The startup probe checks TempFolder separately for operations such as restores.
 type LocalFolders struct {
-	TempFolder string
-	DataFolder string
+	TempFolder      string
+	DataFolder      string
+	ReservedFolders []string
 }
 
 // CastSettings returns settings as the settings type S of one provider.
@@ -80,4 +95,9 @@ func CastSettings[S Settings](settings Settings) (S, error) {
 	}
 
 	return typedSettings, nil
+}
+
+type CleanupCheckpoint interface {
+	Load(context.Context) ([]byte, bool, error)
+	Save(context.Context, []byte) error
 }

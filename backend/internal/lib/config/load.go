@@ -20,6 +20,8 @@ const databaseDsnVariable = "DATABASE_DSN"
 const defaultPublishedDatabaseDsnPath = "/dev/shm/databasus-database-dsn"
 
 type LoadSpec struct {
+	DesktopProfile string
+	IsConsole      bool
 	// The storage probe runs before the embedded database exists, so it starts without a
 	// connection string.
 	IsDatabaseRequired bool
@@ -35,6 +37,8 @@ type LoadSpec struct {
 
 // LoadReport tells the caller what Load found, so it can log it once a logger exists.
 type LoadReport struct {
+	DesktopProfile             string
+	TelemetryWarning           string
 	EnvFilePath                string
 	IsEnvFileLoaded            bool
 	IsPublishedDatabaseDsnUsed bool
@@ -44,7 +48,14 @@ type LoadReport struct {
 }
 
 func Load(spec LoadSpec) (Config, LoadReport, error) {
-	var loadedConfig Config
+	if spec.DesktopProfile != "" {
+		return loadDesktop(spec)
+	}
+	loadedConfig := Config{
+		InstallationType:     getInstallationType(false),
+		ServerAddress:        ":4005",
+		EmbeddedPostgresPort: 5437,
+	}
 
 	variables, report, err := ReadVariables(spec)
 	if err != nil {
@@ -81,7 +92,7 @@ func ReadVariables(spec LoadSpec) (map[string]string, LoadReport, error) {
 		}
 	}
 
-	fileVariables, isEnvFileLoaded, err := readEnvFile(report.EnvFilePath)
+	fileVariables, isEnvFileLoaded, err := readEnvFile(report.EnvFilePath, os.Stat)
 	if err != nil {
 		return nil, report, fmt.Errorf("read %s: %w", report.EnvFilePath, err)
 	}
@@ -111,8 +122,8 @@ func ReadVariables(spec LoadSpec) (map[string]string, LoadReport, error) {
 
 // The Docker image carries no .env, so every setting there comes from the operator or from a code
 // default. A development checkout still reads its own .env.
-func readEnvFile(envFilePath string) (map[string]string, bool, error) {
-	_, err := os.Stat(envFilePath)
+func readEnvFile(envFilePath string, stat func(string) (os.FileInfo, error)) (map[string]string, bool, error) {
+	_, err := stat(envFilePath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
 	}
@@ -145,10 +156,13 @@ func readPublishedDatabaseDsn(publishedDsnPath string) (string, error) {
 func setDataPaths(loadedConfig *Config, rootDirectory string) {
 	loadedConfig.DataDirectory = filepath.Join(rootDirectory, "databasus-data")
 	loadedConfig.DataFolder = filepath.Join(loadedConfig.DataDirectory, "backups")
+	loadedConfig.WalQueueFolder = filepath.Join(loadedConfig.DataFolder, "wal-queue")
 	loadedConfig.TempFolder = filepath.Join(loadedConfig.DataDirectory, "temp")
 	loadedConfig.SecretKeyPath = filepath.Join(loadedConfig.DataDirectory, "secret.key")
 	loadedConfig.TelemetryInstancePath = filepath.Join(loadedConfig.DataDirectory, "instance.json")
 	loadedConfig.LogFilePath = filepath.Join(loadedConfig.DataDirectory, "databasus.log")
+	loadedConfig.RecoveryStateDirectory = filepath.Join(loadedConfig.DataDirectory, "instance-recovery")
+	loadedConfig.InstanceBackupSpoolFolder = filepath.Join(loadedConfig.DataDirectory, "instance-backup-spool")
 }
 
 func getRootDirectory(spec LoadSpec) string {

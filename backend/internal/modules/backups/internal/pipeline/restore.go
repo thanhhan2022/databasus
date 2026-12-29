@@ -27,15 +27,17 @@ type OpenRestoreTargetSpec struct {
 	SourceDatabaseID   uuid.UUID
 	SourceDatabaseType databases.Type
 	Target             RestoreTarget
-	IsTimescaleDB      bool
-	Logger             *slog.Logger
+	// BackupVersion is the server version the backup was taken from, which the target must not be
+	// older than.
+	BackupVersion string
+	IsTimescaleDB bool
+	Logger        *slog.Logger
 }
 
-// StoredBackup names the file of a backup and how it was encrypted.
+// Every copy holds the same bytes, so a read takes the first one that opens.
 type StoredBackup struct {
-	BackupID  uuid.UUID
-	StorageID uuid.UUID
-	FileName  string
+	BackupID uuid.UUID
+	Files    []storages.StoredFileReference
 	// EncryptionHeader is nil for a backup stored without encryption.
 	EncryptionHeader *EncryptionHeader
 }
@@ -67,6 +69,7 @@ func (p *Pipeline) OpenRestoreTarget(ctx context.Context, spec OpenRestoreTarget
 		},
 		target:           spec.Target,
 		sourceDatabaseID: spec.SourceDatabaseID,
+		backupVersion:    spec.BackupVersion,
 		isTimescaleDB:    spec.IsTimescaleDB,
 		logger:           spec.Logger,
 	})
@@ -102,30 +105,23 @@ func (t *OpenedRestoreTarget) Close() {
 }
 
 func (t *OpenedRestoreTarget) restore(runCtx context.Context, backup StoredBackup) error {
-	storageReader, err := t.pipeline.storages.GetStorageReader(runCtx, backup.StorageID)
-	if err != nil {
-		if runCtx.Err() != nil {
-			return runcontext.DescribeRestoreInterruption(runCtx)
-		}
-
-		return fmt.Errorf("open the backup's storage: %w", err)
-	}
-
 	return t.pipeline.restoreFromStorage(runCtx, restoreRun{
-		backup:        backup,
-		storageReader: storageReader,
-		sink:          t.sink,
-		compression:   t.compression,
-		logger:        t.logger,
+		backup: backup,
+		openFile: func(ctx context.Context) (io.ReadCloser, error) {
+			return storages.OpenFirstStoredFile(ctx, t.pipeline.storages, backup.Files)
+		},
+		sink:        t.sink,
+		compression: t.compression,
+		logger:      t.logger,
 	})
 }
 
 type restoreRun struct {
-	backup        StoredBackup
-	storageReader storages.StorageReader
-	sink          logicalRestoreSink
-	compression   storedCompression
-	logger        *slog.Logger
+	backup      StoredBackup
+	openFile    func(ctx context.Context) (io.ReadCloser, error)
+	sink        logicalRestoreSink
+	compression storedCompression
+	logger      *slog.Logger
 }
 
 // restoreFromStorage streams the backup file from the storage, decrypts and decompresses it, and
@@ -133,7 +129,7 @@ type restoreRun struct {
 // decoded stream, because the restore tool fails on the half statement a broken stream fed it, and
 // that error would otherwise be reported as the cause.
 func (p *Pipeline) restoreFromStorage(runCtx context.Context, run restoreRun) error {
-	backupFile, err := run.storageReader.OpenFile(runCtx, run.backup.FileName)
+	backupFile, err := run.openFile(runCtx)
 	if err != nil {
 		if runCtx.Err() != nil {
 			return runcontext.DescribeRestoreInterruption(runCtx)

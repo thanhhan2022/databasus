@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -18,10 +19,69 @@ import (
 	"databasus-backend/internal/app/apptest"
 	apiclient "databasus-backend/internal/lib/apiclient"
 	containers "databasus-backend/internal/lib/testcontainers"
+	"databasus-backend/internal/lib/testfiles"
 )
 
 func TestTestStorageSettings(t *testing.T) {
 	t.Parallel()
+
+	t.Run("checks the selected folder when the temporary folder refuses writes", func(t *testing.T) {
+		t.Parallel()
+		tm := newTeam(t)
+		testfiles.RefuseNewFiles(t, tm.app.GetTempFolder())
+		check := testUnsavedSettings(
+			t,
+			tm.owner,
+			apiclient.StorageSettingsTest{
+				WorkspaceId: tm.workspace.Id,
+				Settings:    newLocalSettingsWithSubPath(t, "team"),
+			},
+		)
+		assert.True(t, check.IsConnected)
+		assert.Empty(t, listFolderEntries(t, filepath.Join(tm.app.GetDataFolder(), "team")))
+	})
+	t.Run("returns 400 invalid_request and touches no folder when the local sub-path climbs out", func(t *testing.T) {
+		t.Parallel()
+
+		tm := newTeam(t)
+		dataFolderEntries := listFolderEntries(t, tm.app.GetDataFolder())
+		tempFolderEntries := listFolderEntries(t, tm.app.GetTempFolder())
+
+		response, err := tm.owner.Client.TestStorageSettingsWithResponse(t.Context(), apiclient.StorageSettingsTest{
+			WorkspaceId: tm.workspace.Id,
+			StorageId:   nil,
+			Settings:    newLocalSettingsWithSubPath(t, "../../etc"),
+		})
+
+		require.NoError(t, err)
+		requireProblem(t, response.StatusCode(), response.Body, http.StatusBadRequest,
+			apiclient.ProblemCodeInvalidRequest)
+		assert.Equal(t, dataFolderEntries, listFolderEntries(t, tm.app.GetDataFolder()))
+		assert.Equal(t, tempFolderEntries, listFolderEntries(t, tm.app.GetTempFolder()))
+	})
+
+	t.Run("returns 400 invalid_request and creates no folder when the named local storage has another sub-path",
+		func(t *testing.T) {
+			t.Parallel()
+
+			tm := newTeam(t)
+			localStorage := createStorage(t, tm.owner, apiclient.StorageCreate{
+				WorkspaceId: tm.workspace.Id,
+				Name:        "Team A",
+				Settings:    newLocalSettingsWithSubPath(t, "team-a"),
+			})
+
+			response, err := tm.owner.Client.TestStorageSettingsWithResponse(t.Context(), apiclient.StorageSettingsTest{
+				WorkspaceId: tm.workspace.Id,
+				StorageId:   &localStorage.Id,
+				Settings:    newLocalSettingsWithSubPath(t, "team-b"),
+			})
+
+			require.NoError(t, err)
+			requireProblem(t, response.StatusCode(), response.Body, http.StatusBadRequest,
+				apiclient.ProblemCodeInvalidRequest)
+			assert.NoDirExists(t, filepath.Join(tm.app.GetDataFolder(), "team-b"))
+		})
 
 	t.Run("connects to the entered FTP server and creates no storage when settings are tested before saving",
 		func(t *testing.T) {

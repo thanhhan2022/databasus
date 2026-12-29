@@ -41,8 +41,11 @@ func (namespace StorageNamespace) HoldNextDeletion(t *testing.T, owner Session, 
 	release := func() { releaseOnce.Do(func() { close(released) }) }
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		requestCount.Add(1)
-		if request.Method == http.MethodPost && request.URL.Query().Has("delete") &&
-			isHeld.CompareAndSwap(false, true) {
+
+		query := request.URL.Query()
+		isBatch := request.Method == http.MethodPost && query.Has("delete")
+		isObject := request.Method == http.MethodDelete && !query.Has("uploadId")
+		if (isBatch || isObject) && isHeld.CompareAndSwap(false, true) {
 			close(started)
 			select {
 			case <-released:
@@ -65,7 +68,7 @@ func (namespace StorageNamespace) HoldNextDeletion(t *testing.T, owner Session, 
 	t.Cleanup(server.Close)
 	t.Cleanup(release)
 
-	namespace.setEndpoint(t, owner, server.URL)
+	namespace.SetEndpoint(t, owner, server.URL)
 
 	return HeldStorageDeletion{Started: started, Release: release, GetRequestCount: requestCount.Load}
 }

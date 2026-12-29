@@ -22,6 +22,7 @@ func (s CommonBackupSpec) runStreamParams(
 	codec catalog.BackupCompression,
 ) runStreamParams {
 	return runStreamParams{
+		Selection:  s.Publication.Publication.GetWriteSelection(),
 		FileStore:  s.FileStore,
 		StorageID:  s.StorageID,
 		Logger:     s.Logger,
@@ -87,16 +88,20 @@ func streamWithCodecFallback(
 					IncrementalManifestPath: spec.IncrementalManifestPath,
 					SystemID:                spec.SystemID,
 					Clock:                   spec.Common.ExecutionClock,
-					FirstByteTimeout:        10 * time.Minute,
-					StallTimeout:            60 * time.Second,
-					StallPollInterval:       10 * time.Second,
-					ProgressInterval:        5 * time.Second,
+					FirstByteTimeout:        streamFirstByteTimeout,
+					SourceStallTimeout:      streamSourceStallTimeout,
+					OutputStallTimeout:      streamOutputStallTimeout,
+					StallPollInterval:       streamStallPollInterval,
+					ProgressInterval:        streamProgressInterval,
 					ProgressListener:        spec.Common.ProgressListener,
 					Logger:                  spec.Common.Logger,
 				},
 				Classify: spec.Classify,
 			},
 		)
+		if (err != nil || outcome.isCompressionUnsupported) && len(outcome.Receipts) > 0 {
+			discardAttemptFiles(context.WithoutCancel(ctx), spec.Common, outcome.Receipts[0])
+		}
 		if err != nil {
 			return Result{}, err
 		}
@@ -110,12 +115,6 @@ func streamWithCodecFallback(
 					slog.Any("selected_codec", codecs[i+1]),
 					slog.Any("backup_id", spec.BackupID),
 				)
-
-				// The next attempt writes a different name, so this one's bytes are
-				// owned by nobody. Handing them back now rather than letting the
-				// commit window expire keeps the rejected attempt from sitting in
-				// the user's storage for as long as a healthy upload would.
-				discardAttemptFiles(ctx, spec.Common, fileName)
 
 				continue
 			}
@@ -133,21 +132,22 @@ func streamWithCodecFallback(
 	return resultFromOutcome(settled, settledFileName), nil
 }
 
-func discardAttemptFiles(ctx context.Context, common CommonBackupSpec, fileName string) {
+func discardAttemptFiles(ctx context.Context, common CommonBackupSpec, receipt storages.WriteReceipt) {
 	err := common.Transactor.Transaction(ctx, func(ctx context.Context) error {
 		return common.FileStore.RequestDiscardedFileDeletions(
 			ctx,
 			storages.DiscardedFiles{
-				DatabaseID: common.Publication.Publication.DatabaseID,
-				References: []storages.StoredFileReference{{StorageID: common.StorageID, FileName: fileName}},
+				DatabaseID:        common.Publication.Publication.DatabaseID,
+				References:        []storages.StoredFileReference{receipt.Reference},
+				PendingDeletionID: receipt.PendingDeletionID,
 			},
 		)
 	})
 	if err != nil {
 		common.Logger.ErrorContext(
 			ctx,
-			"failed to discard a rejected codec attempt",
-			slog.Any("file_name", fileName),
+			"failed to discard an unpublished backup archive",
+			slog.Any("file_name", receipt.Reference.FileName),
 			slog.Any("error", err),
 		)
 	}
@@ -158,6 +158,7 @@ func resultFromOutcome(outcome streamOutcome, fileName string) Result {
 		Status:                 outcome.Status,
 		ErrorReason:            outcome.ErrorReason,
 		ErrorMessage:           outcome.ErrorMessage,
+		StorageFailure:         outcome.StorageFailure,
 		Receipts:               outcome.Receipts,
 		FileName:               fileName,
 		TimelineID:             outcome.TimelineID,
@@ -237,6 +238,7 @@ func verifyFullTimelineCompatibility(
 		ctx,
 		conn,
 		common.SourceDB,
+		common.SourceClusterID,
 		common.BackupRepo,
 		common.HistoryRepo,
 	)
@@ -246,13 +248,16 @@ func verifyFullTimelineCompatibility(
 	}
 
 	refusal, canProceed = timelineRefusalResult(decision, false)
+	if isDifferentCluster(decision) {
+		refusal = settleDifferentCluster(ctx, common, decision, refusal)
+	}
 
 	return refusal, decision.LiveTimelineID, canProceed
 }
 
 func timelineRefusalResult(decision *timelines.TimelineDecision, refuseNewerTimeline bool) (Result, bool) {
 	switch decision.Kind {
-	case timelines.TimelineContinue:
+	case timelines.TimelineContinue, timelines.TimelineContinueAcrossPromotion:
 		return Result{}, true
 
 	case timelines.TimelineFailoverDetected:
@@ -266,7 +271,7 @@ func timelineRefusalResult(decision *timelines.TimelineDecision, refuseNewerTime
 			Status:      catalog.BackupStatusChainBroken,
 			ErrorReason: &reason,
 			ErrorMessage: fmt.Sprintf(
-				"timeline switch detected: root FULL TL %d, live TL %d",
+				"timeline switch detected: chain TL %d, live TL %d",
 				decision.ExpectedTimelineID, decision.LiveTimelineID,
 			),
 		}, false
@@ -299,7 +304,11 @@ func timelineRefusalResult(decision *timelines.TimelineDecision, refuseNewerTime
 	return Result{}, true
 }
 
-func recheckFullStreamFailure(
+// recheckStreamFailure compares the live timeline after a failed stream with the timeline captured
+// at preflight. A newer timeline means the source was promoted during the transfer, so the
+// failure is FAILOVER_DURING_BACKUP. Comparing with the preflight timeline rather than the chain's
+// keeps an INCREMENTAL on a chain that crossed a promotion earlier from reading as a new promotion.
+func recheckStreamFailure(
 	ctx context.Context,
 	common CommonBackupSpec,
 	preflightTimelineID int,
@@ -313,17 +322,22 @@ func recheckFullStreamFailure(
 	if err != nil {
 		common.Logger.WarnContext(
 			ctx,
-			"cluster identity recheck failed after full stream failure",
+			"cluster identity recheck failed after stream failure",
 			slog.Any("error", err),
 		)
 
 		return streamResult
 	}
 
-	return classifyFullStreamFailureAfterIdentity(streamResult, preflightTimelineID, decision)
+	recheckedResult := classifyStreamFailureAfterIdentity(streamResult, preflightTimelineID, decision)
+	if isDifferentCluster(decision) {
+		return settleDifferentCluster(ctx, common, decision, recheckedResult)
+	}
+
+	return recheckedResult
 }
 
-func classifyFullStreamFailureAfterIdentity(
+func classifyStreamFailureAfterIdentity(
 	streamResult Result,
 	preflightTimelineID int,
 	decision *timelines.TimelineDecision,
@@ -335,7 +349,7 @@ func classifyFullStreamFailureAfterIdentity(
 			Status:      catalog.BackupStatusError,
 			ErrorReason: &reason,
 			ErrorMessage: fmt.Sprintf(
-				"timeline advanced during FULL: preflight TL %d, live TL %d",
+				"timeline advanced during backup: preflight TL %d, live TL %d",
 				preflightTimelineID,
 				decision.LiveTimelineID,
 			),
@@ -343,42 +357,6 @@ func classifyFullStreamFailureAfterIdentity(
 	}
 
 	refusal, canProceed := timelineRefusalResult(decision, false)
-	if !canProceed {
-		return refusal
-	}
-
-	return streamResult
-}
-
-func recheckIncrementalStreamFailure(
-	ctx context.Context,
-	common CommonBackupSpec,
-	rootFullTimelineID int,
-	streamResult Result,
-) Result {
-	if ctx.Err() != nil || streamResult.Status == catalog.BackupStatusCanceled {
-		return streamResult
-	}
-
-	decision, err := inspectTimelineAgainstExpected(ctx, common, rootFullTimelineID)
-	if err != nil {
-		common.Logger.WarnContext(
-			ctx,
-			"cluster identity recheck failed after incremental stream failure",
-			slog.Any("error", err),
-		)
-
-		return streamResult
-	}
-
-	return classifyIncrementalStreamFailureAfterIdentity(streamResult, decision)
-}
-
-func classifyIncrementalStreamFailureAfterIdentity(
-	streamResult Result,
-	decision *timelines.TimelineDecision,
-) Result {
-	refusal, canProceed := timelineRefusalResult(decision, true)
 	if !canProceed {
 		return refusal
 	}

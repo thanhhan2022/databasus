@@ -23,7 +23,12 @@ export const smtpNotifier: ApiComponents['schemas']['Notifier'] = {
   },
 };
 export const applicationFixtures = (): HttpFixture[] => [
-  apiResponse({ method: 'get', path: '/sign-in-options', status: 200, body: { hasAnyUser: true } }),
+  apiResponse({
+    method: 'get',
+    path: '/sign-in-options',
+    status: 200,
+    body: { installationType: 'server-x64-docker', hasAnyUser: true, isRegistrationOpen: true },
+  }),
   apiResponse({
     method: 'get',
     path: '/system/disk-usages',
@@ -44,7 +49,10 @@ export const applicationFixtures = (): HttpFixture[] => [
       name: 'Owner',
       role: 'ADMIN',
       status: 'ACTIVE',
+      isRootAdmin: false,
       createdAt: '2026-10-01T00:00:00Z',
+      authenticatorAppConnectedAt: null,
+      unusedRecoveryCodeCount: null,
     },
   }),
   apiResponse({
@@ -64,7 +72,9 @@ export const applicationFixtures = (): HttpFixture[] => [
       isAllowMemberInvitations: false,
       isMemberAllowedToCreateWorkspaces: false,
       isEmailConfigured: true,
-      isTwoFactorAuthRequired: false,
+      installationType: 'server-x64-docker',
+      isPublicUrlConfigured: false,
+      twoFactorRequirement: 'OFF',
     },
   }),
   apiResponse({ method: 'get', path: '/databases', status: 200, body: { items: [] } }),

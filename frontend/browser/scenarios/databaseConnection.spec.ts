@@ -46,7 +46,13 @@ const savedDatabase: Database = {
 const backupConfig: components['schemas']['BackupConfig'] = {
   cleanup: { pendingFileCount: 0, failedFileCount: 0 },
   databaseId: savedDatabase.id,
-  storageId: storage.id,
+  storages: [
+    {
+      storageId: storage.id,
+      sync: { storedBackupCount: 0, pendingBackupCount: 0, failingBackupCount: 0 },
+    },
+  ],
+  completedBackupCount: 0,
   isBackupsEnabled: false,
   encryption: 'NONE',
   settings: {
@@ -111,6 +117,7 @@ test.use({
           intervalMinutes: 1,
           failedAttemptsBeforeUnavailable: 3,
           attemptRetentionDays: 7,
+          shouldConfirmEnabling: false,
         },
       }),
       apiResponse({
@@ -132,7 +139,7 @@ test.use({
         body: {
           id: 'backup-id',
           databaseId: savedDatabase.id,
-          storageId: storage.id,
+          copies: [{ storageId: storage.id, status: 'STORED' }],
           status: 'IN_PROGRESS',
           sizeMb: 0,
           rawDatabaseSizeMb: 0,
@@ -151,6 +158,7 @@ test.use({
           isAutomaticVerificationEnabled: false,
           scheduleType: 'AFTER_BACKUP',
           schedule: { type: 'DAILY' },
+          afterBackupKinds: [],
           notificationTriggers: [],
         },
       }),
@@ -165,11 +173,14 @@ const serveDatabases = async (page: Page, initialDatabases: Database[]) => {
   const storedDatabases = new Map(initialDatabases.map((database) => [database.id, database]));
   const sentBodies: string[] = [];
 
-  const withoutSecrets = (settings: Database['settings']): Database['settings'] => ({
-    ...settings,
-    password: undefined,
-    sshTunnel: { ...settings.sshTunnel, password: undefined },
-  });
+  const withoutSecrets = (settings: Database['settings']): Database['settings'] =>
+    settings.type === 'SQLITE' || settings.type === 'FILES'
+      ? { ...settings, sshConnection: { ...settings.sshConnection, password: undefined } }
+      : {
+          ...settings,
+          password: undefined,
+          sshTunnel: { ...settings.sshTunnel, password: undefined },
+        };
 
   await page.route(/\/api\/v1\/databases(\?.*)?$/, async (route) => {
     if (route.request().method() === 'GET') {
@@ -289,7 +300,10 @@ test('creates a database, edits it and reads it again without any secret', async
   await page.getByRole('button', { name: 'Test connection' }).click();
   await page.getByRole('button', { name: 'Continue' }).click();
 
-  await page.getByRole('dialog').getByRole('combobox', { name: 'Storage' }).click();
+  await page
+    .getByRole('dialog')
+    .getByRole('combobox', { name: 'Add storage', exact: true })
+    .click();
   await page.getByRole('option', { name: 'Archive', exact: true }).click();
   await page.getByRole('button', { name: 'Continue' }).click();
 
@@ -306,7 +320,9 @@ test('creates a database, edits it and reads it again without any secret', async
 
   await wizard.getByRole('button', { name: 'Back', exact: true }).click();
 
-  await expect(wizard.getByRole('combobox', { name: 'Storage' })).toContainText('Archive');
+  await expect(wizard.getByRole('list', { name: 'Storages', exact: true })).toContainText(
+    'Archive',
+  );
 
   await wizard.getByRole('button', { name: 'Continue', exact: true }).click();
   await page.getByRole('button', { name: 'Complete' }).click();

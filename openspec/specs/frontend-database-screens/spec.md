@@ -406,7 +406,7 @@ The advanced settings of a logical backup configuration SHALL start open when th
 
 ### Requirement: Logical configuration save follows the acknowledged values
 
-The settings section of a logical backup configuration SHALL enable Save only while the values the form shows differ from the acknowledged configuration. Reverting an edit SHALL disable Save again. Default values the form filled in for a retention policy that is no longer chosen SHALL not count as a difference.
+The settings section of a logical backup configuration SHALL enable Save only while the values the form shows differ from the acknowledged configuration. A different set of storages and a different order of the storage list SHALL both count as a difference. Reverting an edit SHALL disable Save again. Default values the form filled in for a retention policy that is no longer chosen SHALL not count as a difference.
 
 #### Scenario: A user reverts an edit
 
@@ -417,6 +417,11 @@ The settings section of a logical backup configuration SHALL enable Save only wh
 
 - **WHEN** a saved configuration uses the time period policy and holds no GFS period, and the user switches to GFS and back to the time period
 - **THEN** Save is disabled
+
+#### Scenario: A user reorders storages
+
+- **WHEN** the user swaps storages A and B in the list
+- **THEN** Save is enabled, and after the previous order is restored it is disabled again
 
 ### Requirement: Completing the database creation wizard creates one database
 
@@ -942,13 +947,14 @@ Changing the interface language SHALL keep the unsaved input of the physical bac
 
 - **WHEN** a user changes the language while the physical restore screen shows restore commands
 - **THEN** the commands and their token stay the same, no new token is requested and the titles around them use the selected language
+
 ### Requirement: Live file cleanup appears only beside Storage
 
-Logical and physical backup settings SHALL show current storage name and provider icon with a compact contextual cleanup notice directly in that Storage section only while the visible pending count is nonzero. The notice SHALL state that old files are being deleted, show how many remain, and identify files awaiting retry without claiming that old backups are being copied. It SHALL use a progress activity indicator without inventing a percentage or fixed total.
+Logical and physical backup settings SHALL show in the Storage section each storage of the current list with its name and provider icon. They SHALL also mark the primary storage and show the sync summary only for a storage that lacks some completed backups: for logical under the rules of `backup-copies`, for physical under the rules of `physical-backup-copies`, where the summary counts full and incremental backups. A compact contextual cleanup notice SHALL appear directly in that section and only while the visible pending count is nonzero. The notice SHALL state that old files are being deleted, show how many remain, and identify files awaiting retry without claiming that old backups are being copied. It SHALL use a progress activity indicator without inventing a percentage or fixed total.
 
-The Storage section and its active cleanup SHALL remain available with scheduled backups disabled or no current storage selected. Empty or completed history SHALL occupy no space. The workspace database list, backup editor and transfer dialog SHALL contain no storage-switch history. A committed transfer SHALL close its dialog and update the source list in place; opening the transferred database in its target workspace SHALL read its current cleanup normally.
+The Storage section and its active cleanup SHALL remain available with scheduled backups disabled or an empty storage list. Empty or completed history SHALL occupy no space. The workspace database list, backup editor and transfer dialog SHALL contain no storage-switch history. A committed transfer SHALL close its dialog and update the source list in place; opening the transferred database in its target workspace SHALL read its current cleanup normally.
 
-The notice SHALL fit the existing page scroll region in light and dark themes, support keyboard access to its retry action and wrap at narrow widths and enlarged text. Its status SHALL remain understandable without color alone.
+The notice and the sync summary SHALL fit the existing page scroll region in light and dark themes, support keyboard access to the retry action and wrap at narrow widths and enlarged text. Their status SHALL remain understandable without color alone. The sync summary SHALL name the number of failing copies in text when it is nonzero.
 
 #### Scenario: No cleanup is pending
 
@@ -960,6 +966,22 @@ The notice SHALL fit the existing page scroll region in light and dark themes, s
 - **WHEN** a selected logical or physical database has visible pending file deletions
 - **THEN** a single notice appears directly beside Storage and no banner appears above the database list
 
+#### Scenario: Several storages are listed
+
+- **WHEN** the storage list of a logical config is A, B and C
+- **THEN** the Storage section shows A, B and C in that order, A is marked as primary, and the sync summary is visible only beside the storages that lack some completed backups
+
+#### Scenario: Several storages in the list of a physical config
+
+- **WHEN** the storage list of a physical config is A and B, and B lacks 3 of 10 completed full and incremental backups
+- **THEN** the Storage section shows A and B in that order, and A shows its name, provider icon and primary mark and shows no sync summary
+- **AND** B shows "Copied 7 of 10"
+
+#### Scenario: Some physical backup copies are failing
+
+- **WHEN** the storage list of a physical config is A and B, B stores 4 of 10 completed full and incremental backups, and one copy in B is `FAILING`
+- **THEN** B shows "Copied 4 of 10" and names the one failing copy in text, while A shows no sync summary
+
 #### Scenario: Scheduled backups are disabled
 
 - **WHEN** a database has pending cleanup and scheduled backups are disabled
@@ -967,7 +989,7 @@ The notice SHALL fit the existing page scroll region in light and dark themes, s
 
 #### Scenario: The configured storage is cleared
 
-- **WHEN** no current storage is selected but earlier visible obligations remain
+- **WHEN** the storage list is empty but earlier visible obligations remain
 - **THEN** the Storage section still shows their cleanup notice
 
 #### Scenario: A storage-changing transfer succeeds
@@ -977,8 +999,8 @@ The notice SHALL fit the existing page scroll region in light and dark themes, s
 
 #### Scenario: The screen is narrow or uses a dark theme
 
-- **WHEN** the active notice is viewed at 320 CSS pixels, enlarged text or in either supported theme
-- **THEN** its text and actions remain readable inside the settings region without a new page-wide overflow or scroll owner
+- **WHEN** the active notice and the sync summary are viewed at 320 CSS pixels, enlarged text or in either supported theme
+- **THEN** their text and actions remain readable inside the settings region without a new page-wide overflow or scroll owner
 
 ### Requirement: Background cleanup reads preserve the settings session
 
@@ -1046,3 +1068,84 @@ Completing the creation wizard SHALL retain the existing rule that selects the c
 
 - **WHEN** the selected database is successfully deleted while it remains selected
 - **THEN** an available remaining database or the empty list becomes the destination and replaces the deleted database's address
+
+### Requirement: Switching the healthcheck on for Neon asks for a delayed confirmation
+
+When the healthcheck editor shows a database whose config says that switching the checks on needs a confirmation, turning the checks switch from off to on SHALL NOT turn it on at once. The editor SHALL show a confirmation dialog that explains, in the interface language, that Neon stops billing compute while the database sleeps, that a check every minute keeps it awake, and that compute is then billed around the clock. The dialog's confirm button SHALL be disabled for 10 seconds after the dialog opens and SHALL show the seconds left while it waits. Confirming SHALL turn the switch on and leave the change unsaved until the user saves the section, as for any other edit. Cancelling or closing the dialog SHALL leave the switch off and leave the form's unsaved state as it was before the dialog opened. Turning the switch off SHALL need no confirmation, and a database whose config needs no confirmation SHALL get no dialog.
+
+#### Scenario: The confirm button waits 10 seconds
+
+- **WHEN** the user turns on the checks of a Neon database in the healthcheck editor
+- **THEN** a dialog explains the extra compute cost, the switch stays off, and the confirm button stays disabled with a countdown until 10 seconds have passed
+
+#### Scenario: Confirming after the wait
+
+- **WHEN** 10 seconds have passed in the dialog and the user confirms
+- **THEN** the dialog closes, the switch is on, the check fields appear and the save button is offered
+
+#### Scenario: Cancelling the dialog
+
+- **WHEN** the user cancels or closes the dialog
+- **THEN** the switch stays off, and the save button is shown only if it was already shown before the dialog opened
+
+#### Scenario: Turning the checks off
+
+- **WHEN** the user turns off the checks of a Neon database whose checks are on
+- **THEN** the switch turns off without a dialog
+
+#### Scenario: A database outside Neon
+
+- **WHEN** the user turns on the checks of a database whose config needs no confirmation
+- **THEN** the switch turns on at once without a dialog
+
+### Requirement: The settings screen offers the slot WAL limit dialog for a missing limit
+
+When the settings test of a saved physical database reports `NO_SLOT_WAL_LIMIT`, or a name or notifiers save is refused with `slot_wal_limit_missing`, the screen SHALL show a translated notice where that action reports its failure, keeping the refused section open. The notice says backups keep running but the server must limit the changes it keeps for Databasus. Its action "How to set the limit" SHALL open the slot WAL limit dialog; a viewer gets a calm hint without it.
+
+#### Scenario: Testing a saved database without a limit
+
+- **WHEN** an editor tests the connection of a saved physical database from its settings screen and the test reports `NO_SLOT_WAL_LIMIT`
+- **THEN** the screen shows the translated notice where the test reports its failure, with the action "How to set the limit"
+- **AND** it shows neither the server's English text nor a message that the database could not be reached
+
+#### Scenario: A rename is refused
+
+- **WHEN** an editor renames a saved physical database whose source has no slot WAL limit and the save is refused with `code` `slot_wal_limit_missing`
+- **THEN** the name section stays open with the entered name, and the notice appears under it instead of a connection failure
+
+#### Scenario: A notifiers save is refused
+
+- **WHEN** an editor changes the notifiers of a saved physical database whose source has no slot WAL limit and the save is refused with `code` `slot_wal_limit_missing`
+- **THEN** the notifiers section stays open with the chosen notifiers, and the notice appears inside it in place of its save failure
+
+#### Scenario: A connection section save is refused
+
+- **WHEN** an editor saves the connection section of such a database and the save is refused with `code` `slot_wal_limit_missing`
+- **THEN** the connection section stays open with the entered values and opens the slot WAL limit dialog, and the screen shows no separate notice
+
+#### Scenario: Opening the dialog from the notice
+
+- **WHEN** the editor uses the action "How to set the limit"
+- **THEN** the slot WAL limit dialog opens over the settings screen, and its check and its button use the saved database's stored secrets at its saved address
+- **AND** the open section stays open with its values
+
+#### Scenario: Checking again from the settings screen
+
+- **WHEN** the dialog was opened from the notice, the limit is set, and the editor uses "Check again" or the set button
+- **THEN** the settings screen's connection test runs and passes, the dialog and the notice close, and the editor can repeat the refused save
+
+#### Scenario: Checking again fails for another reason
+
+- **WHEN** the dialog was opened from the notice and the editor uses "Check again", and the screen's connection test fails because the stored password is wrong
+- **THEN** the dialog closes, and the screen's translated connection failure replaces the notice in its action failure place
+
+#### Scenario: Closing the dialog
+
+- **WHEN** the editor closes the dialog opened from the notice
+- **THEN** the notice and its action "How to set the limit" stay on the screen
+
+#### Scenario: A viewer tests the database
+
+- **WHEN** a viewer tests the connection of a saved physical database whose source has no slot WAL limit
+- **THEN** the screen shows, where the test reports its failure, a calm hint that backups keep running and that an editor must limit the changes the server keeps for Databasus, without the action
+- **AND** it shows neither the server's English text nor a message that the database could not be reached

@@ -14,6 +14,12 @@ import (
 func TestWriteFile(t *testing.T) {
 	t.Parallel()
 
+	t.Run("rejects a name already claimed for deletion before opening it", testLocalRegistration)
+	t.Run("schedules immediately after cancellation", func(t *testing.T) { t.Parallel(); testCanceledSave(t, false) })
+	t.Run(
+		"keeps the original deadline when scheduling after cancellation fails",
+		func(t *testing.T) { t.Parallel(); testCanceledSave(t, true) },
+	)
 	t.Run("returns a receipt and holds the obligation when the provider accepts the file", func(t *testing.T) {
 		t.Parallel()
 		files := newTestFiles(t)
@@ -94,7 +100,7 @@ func TestWriteFile(t *testing.T) {
 		assert.Zero(t, files.getLiveWriteCount())
 	})
 
-	t.Run("leaves the file eligible when the storage cannot be located", func(t *testing.T) {
+	t.Run("creates no obligation when the storage cannot be located", func(t *testing.T) {
 		t.Parallel()
 		files := newTestFiles(t)
 		files.locator.err = errors.New("no such storage")
@@ -103,10 +109,8 @@ func TestWriteFile(t *testing.T) {
 		_, err := files.store.WriteFile(t.Context(), reference, strings.NewReader("payload"))
 
 		require.ErrorIs(t, err, files.locator.err)
-
 		_, isPending := files.findPending(t, reference)
-		require.True(t, isPending)
-		assert.True(t, files.isDue(t, reference))
+		assert.False(t, isPending)
 	})
 
 	t.Run("fails without sending bytes when the storage was deleted", func(t *testing.T) {
@@ -215,19 +219,19 @@ func TestConfirmFileWrites(t *testing.T) {
 		files := newTestFiles(t)
 		storageID := files.createStorage(t)
 		backup := StoredFileReference{StorageID: storageID, FileName: "backup-1"}
-		sidecar := StoredFileReference{StorageID: storageID, FileName: "backup-1.metadata"}
+		manifest := StoredFileReference{StorageID: storageID, FileName: "backup-1.manifest"}
 
 		backupReceipt, err := files.store.WriteFile(t.Context(), backup, strings.NewReader("payload"))
 		require.NoError(t, err)
 
-		sidecarReceipt, err := files.store.WriteFile(t.Context(), sidecar, strings.NewReader("meta"))
+		manifestReceipt, err := files.store.WriteFile(t.Context(), manifest, strings.NewReader("manifest"))
 		require.NoError(t, err)
 
 		require.NoError(t, files.inTransaction(t, func(ctx context.Context) error {
-			return files.store.ConfirmFileWrites(ctx, []WriteReceipt{backupReceipt, sidecarReceipt})
+			return files.store.ConfirmFileWrites(ctx, []WriteReceipt{backupReceipt, manifestReceipt})
 		}))
 
-		for _, reference := range []StoredFileReference{backup, sidecar} {
+		for _, reference := range []StoredFileReference{backup, manifest} {
 			_, isPending := files.findPending(t, reference)
 			assert.False(t, isPending, "a published file carries no obligation")
 		}
@@ -298,12 +302,12 @@ func TestConfirmFileWrites(t *testing.T) {
 		files := newTestFiles(t)
 		storageID := files.createStorage(t)
 		valid := StoredFileReference{StorageID: storageID, FileName: "backup-1"}
-		stale := StoredFileReference{StorageID: storageID, FileName: "backup-1.metadata"}
+		stale := StoredFileReference{StorageID: storageID, FileName: "backup-1.manifest"}
 
 		validReceipt, err := files.store.WriteFile(t.Context(), valid, strings.NewReader("payload"))
 		require.NoError(t, err)
 
-		staleReceipt, err := files.store.WriteFile(t.Context(), stale, strings.NewReader("meta"))
+		staleReceipt, err := files.store.WriteFile(t.Context(), stale, strings.NewReader("manifest"))
 		require.NoError(t, err)
 
 		files.requestDeletions(t, stale)

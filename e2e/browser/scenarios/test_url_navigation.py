@@ -2,13 +2,28 @@ import os
 import re
 import uuid
 
-from application_screens import Account, open_application, sign_in
+from application_screens import Account, open_application, read_api, sign_in, write_api
 from navigation_api import NavigationRequest, get_identity, request_navigation_api
 from navigation_workspace import create_navigation_workspace
 from playwright.sync_api import Browser, Page, expect
+from second_factor_api import send_without_session
 
 
 class TestUrlNavigation:
+    def test_shows_api_requests_without_signing_in(self, page: Page) -> None:
+        page.goto("/api/docs")
+
+        expect(page.get_by_role("heading", name="Databasus API")).to_be_visible()
+        example = page.locator("pre").filter(has_text="/api/v1/system/health")
+        expect(example).to_contain_text("curl ")
+
+        page.get_by_role("button", name="Test Request (get /system/health)").click()
+        with page.expect_response("/api/v1/system/health") as health:
+            page.get_by_role("button", name="Send get request to").click()
+
+        assert health.value.request.method == "GET"
+        assert health.value.status == 200
+
     def test_restores_a_database_tab_after_reload_and_browser_history_navigation(
         self, page: Page, instance_admin: Account
     ) -> None:
@@ -68,6 +83,7 @@ class TestUrlNavigation:
         available_workspace = create_navigation_workspace(page)
         foreign_workspace = create_navigation_workspace(page)
         member_account = Account(f"url-member-{uuid.uuid4()}@example.com", uuid.uuid4().hex)
+        _sign_up_with_registration_opened(page, member_account)
         membership = request_navigation_api(
             page,
             NavigationRequest(
@@ -76,17 +92,6 @@ class TestUrlNavigation:
                     "workspaceId": available_workspace.workspace_id,
                     "email": member_account.email,
                     "role": "WORKSPACE_ADMIN",
-                },
-            ),
-        )
-        request_navigation_api(
-            page,
-            NavigationRequest(
-                "/users",
-                {
-                    "email": member_account.email,
-                    "password": member_account.password,
-                    "name": "URL member",
                 },
             ),
         )
@@ -143,3 +148,35 @@ class TestUrlNavigation:
             expect(member_page.get_by_role("link", name="Profile", exact=True)).to_be_visible()
         finally:
             member_context.close()
+
+
+INSTANCE_SETTINGS_PATH = "/api/v1/instance-settings"
+EDITABLE_SETTINGS = (
+    "isAllowExternalRegistrations",
+    "isAllowMemberInvitations",
+    "isMemberAllowedToCreateWorkspaces",
+    "twoFactorRequirement",
+)
+
+
+def _sign_up_with_registration_opened(page: Page, account: Account) -> None:
+    # Registration is closed by default, and the other scenarios of the run expect it closed.
+    original_settings = read_api(page, INSTANCE_SETTINGS_PATH)
+    editable_settings = {name: original_settings[name] for name in EDITABLE_SETTINGS}
+    write_api(
+        page,
+        "PUT",
+        INSTANCE_SETTINGS_PATH,
+        {**editable_settings, "isAllowExternalRegistrations": True},
+    )
+
+    try:
+        sign_up_answer = send_without_session(
+            page,
+            "POST",
+            "/api/v1/users",
+            {"email": account.email, "password": account.password, "name": "URL member"},
+        )
+        assert sign_up_answer.status == 201, sign_up_answer.status
+    finally:
+        write_api(page, "PUT", INSTANCE_SETTINGS_PATH, editable_settings)

@@ -21,6 +21,7 @@ import (
 	"databasus-backend/internal/lib/database"
 	"databasus-backend/internal/modules/storages/internal/files"
 	storageshttpapi "databasus-backend/internal/modules/storages/internal/httpapi"
+	"databasus-backend/internal/modules/storages/internal/instancerecovery"
 	"databasus-backend/internal/modules/storages/internal/module"
 	"databasus-backend/internal/modules/storages/internal/providers"
 	"databasus-backend/internal/modules/storages/internal/providers/azureblob"
@@ -46,12 +47,24 @@ type (
 	StorageTransferring = storage.Transferring
 	// StorageTransferringHandler runs in the transfer's transaction; an error refuses the transfer.
 	StorageTransferringHandler = storage.TransferringHandler
+	// StorageDeleting names the locked storages a storage or workspace deletion is about to delete.
+	StorageDeleting = storage.Deleting
+	// StorageDeletingHandler runs in the deletion's transaction before the storages' own checks; an
+	// error refuses the deletion.
+	StorageDeletingHandler = storage.DeletingHandler
 	// StoredFileReference names a file in a storage.
-	StoredFileReference = files.StoredFileReference
+	StoredFileReference  = files.StoredFileReference
+	SelectedFile         = files.SelectedFile
+	LocalFileRegistering = files.LocalFileRegistering
+	RegistrationHandler  = files.RegistrationHandler
+	RegisteredWriteError = files.RegisteredWriteError
+	SelectionCheckError  = files.SelectionCheckError
 	// WriteReceipt is the permission to publish one uploaded file in a catalog transaction.
 	WriteReceipt = files.WriteReceipt
 	// StorageReader opens files of one storage.
 	StorageReader = files.StorageReader
+	// StorageReaders opens the storages of the references OpenFirstStoredFile tries.
+	StorageReaders = files.StorageReaders
 	// BackgroundWrite is an upload running beside the producer that feeds it through a pipe.
 	BackgroundWrite = files.BackgroundWrite
 	// BackgroundWriteSpec names the file, the pipe the upload reads and the callback of a failure.
@@ -66,6 +79,31 @@ type (
 	CleanupSummary      = files.CleanupSummary
 )
 
+var (
+	ErrStoredFileNotFound = providers.ErrFileNotFound
+	ErrDeletionBlocked    = files.ErrDeletionBlocked
+	// ErrNoStoredFileReference is what OpenFirstStoredFile answers when it gets no reference to try.
+	ErrNoStoredFileReference = files.ErrNoStoredFileReference
+)
+
+type CheckedDeletions = files.CheckedDeletions
+
+// A budgeted deletion may commit before it reaches a newly published file.
+func RequireCheckedDeletions(ctx context.Context, references []StoredFileReference) error {
+	return files.RequireCheckedDeletions(ctx, references)
+}
+
+// OpenFirstStoredFile opens the first of the ordered references whose storage and file open, so every
+// reader of a file kept in several storages falls back to the next copy the same way. Its error names
+// every reference it tried.
+func OpenFirstStoredFile(
+	ctx context.Context,
+	readers StorageReaders,
+	references []StoredFileReference,
+) (io.ReadCloser, error) {
+	return files.OpenFirstStoredFile(ctx, readers, references)
+}
+
 // ProductionFileTimings is the policy of a running instance; tests pass shorter timings.
 func ProductionFileTimings() FileTimings {
 	return FileTimings{
@@ -78,18 +116,17 @@ func ProductionFileTimings() FileTimings {
 	}
 }
 
-// LocalStorageProbe is what the local storage probe needs; it runs without Deps.
-type LocalStorageProbe struct {
-	Folders LocalFolders
-	Logger  *slog.Logger
-}
-
 type Module interface {
 	RegisterRoutes(routes gin.IRouter, hooks *apierror.Hooks)
 
+	SubscribeToLocalFileRegistering(handler RegistrationHandler)
+	WriteSelectedFile(ctx context.Context, target SelectedFile, file io.Reader) (WriteReceipt, error)
 	// WriteFile records the obligation to delete the file before the first byte leaves.
 	WriteFile(ctx context.Context, reference StoredFileReference, file io.Reader) (WriteReceipt, error)
 	StartBackgroundWrite(ctx context.Context, spec BackgroundWriteSpec) BackgroundWrite
+	GetDeletableFiles(ctx context.Context, references []StoredFileReference) map[StoredFileReference]bool
+	// Apply the checked set to the catalog transaction context so a newly published copy cannot bypass the check.
+	CheckFileDeletions(ctx context.Context, references []StoredFileReference) (CheckedDeletions, error)
 	// ConfirmFileWrites and RequestFileDeletions refuse to run outside a transaction in ctx.
 	ConfirmFileWrites(ctx context.Context, receipts []WriteReceipt) error
 	RequestFileDeletions(ctx context.Context, references []StoredFileReference) error
@@ -104,27 +141,42 @@ type Module interface {
 	// GetStorageBlockingTransfer reads the storage in the caller's transaction and makes a transfer of
 	// it wait until that transaction ends, so the workspace the caller checked stays the storage's.
 	GetStorageBlockingTransfer(ctx context.Context, storageID uuid.UUID) (Storage, bool, error)
+	// GetStoragesBlockingChanges reads the storages in the caller's transaction and makes their
+	// deletion and transfer wait until it ends. It leaves out the IDs that match no storage.
+	GetStoragesBlockingChanges(ctx context.Context, storageIDs []uuid.UUID) ([]Storage, error)
+	// GetAllStorages returns every storage of every workspace, ordered by name and ID.
+	GetAllStorages(ctx context.Context) ([]Storage, error)
 	// GetStorageTypes returns the type of every storage of the instance, for telemetry.
-	GetStorageTypes(ctx context.Context) ([]Type, error)
+	GetStorageTypes(ctx context.Context) (map[uuid.UUID]Type, error)
 	TransferStorage(ctx context.Context, actor users.Actor, transfer StorageTransfer) error
 	OnWorkspaceDeleting(ctx context.Context, event workspaces.WorkspaceDeleting) error
 	// SubscribeToStorageTransferring is called by internal/app while it builds the application. The
 	// handlers run in the order they subscribed.
 	SubscribeToStorageTransferring(handler StorageTransferringHandler)
+	// SubscribeToStorageDeleting is called by internal/app while it builds the application. The
+	// handlers run in the order they subscribed.
+	SubscribeToStorageDeleting(handler StorageDeletingHandler)
 	GetJobs() []background.Job
 }
 
 type Deps struct {
-	DB             *gorm.DB
-	Transactor     *database.Transactor
-	Logger         *slog.Logger
-	AuditLog       *audit.Log
-	FieldEncryptor *crypto.FieldEncryptor
-	Users          users.Module
-	Workspaces     workspaces.Module
-	Clock          clock.Source
-	LocalFolders   LocalFolders
-	FileTimings    FileTimings
+	S3MaxPartsPerObject int
+	DB                  *gorm.DB
+	Transactor          *database.Transactor
+	Logger              *slog.Logger
+	AuditLog            *audit.Log
+	FieldEncryptor      *crypto.FieldEncryptor
+	Users               users.Module
+	Workspaces          workspaces.Module
+	Clock               clock.Source
+	LocalFolders        LocalFolders
+	FileTimings         FileTimings
+}
+
+// NormalizeRecoveredState prepares the storages tables of a database a recovery staged: the lost
+// instance's unfinished file writes and deletions are discarded. It returns how many were discarded.
+func NormalizeRecoveredState(ctx context.Context, db *gorm.DB) (int, error) {
+	return instancerecovery.NewService(instancerecovery.NewRepositories(db)).NormalizeRecoveredState(ctx)
 }
 
 func New(deps Deps) Module {
@@ -133,10 +185,14 @@ func New(deps Deps) Module {
 	writes := background.New(background.Deps{Logger: deps.Logger})
 
 	registry := providers.NewRegistry(
-		local.New(local.Deps{Repositories: local.NewRepositories(deps.DB), Folders: deps.LocalFolders}),
+		local.New(
+			local.Deps{WrapDestination: nil, Repositories: local.NewRepositories(deps.DB), Folders: deps.LocalFolders},
+		),
 		s3.New(s3.Deps{
-			Repositories:   s3.NewRepositories(deps.DB, deps.FieldEncryptor),
-			FieldEncryptor: deps.FieldEncryptor,
+			MaxPartsPerObject: deps.S3MaxPartsPerObject,
+			Clock:             deps.Clock,
+			Repositories:      s3.NewRepositories(deps.DB, deps.FieldEncryptor),
+			FieldEncryptor:    deps.FieldEncryptor,
 		}),
 		nas.New(nas.Deps{
 			Repositories:   nas.NewRepositories(deps.DB, deps.FieldEncryptor),
@@ -214,10 +270,13 @@ func New(deps Deps) Module {
 	})
 }
 
-// ProbeLocalStorage saves and deletes a file through local storage. Container startup runs it before
-// the internal database exists, so it needs no Deps.
-func ProbeLocalStorage(ctx context.Context, probe LocalStorageProbe) error {
-	return local.Probe(ctx, local.ProbeSpec{Folders: probe.Folders, Logger: probe.Logger})
+func WithPrimaryWrites(ctx context.Context) context.Context {
+	return files.WithPrimaryWrites(ctx)
+}
+
+// Container startup runs this before the internal database exists.
+func ProbeLocalStorage(ctx context.Context, folders LocalFolders) error {
+	return local.Probe(ctx, folders)
 }
 
 func CheckUpgradeEligibility(ctx context.Context, db *gorm.DB) error {

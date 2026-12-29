@@ -305,6 +305,49 @@ describe('Request lifecycle', () => {
     expect(getCollectionReads()).toHaveLength(2);
   });
 
+  it('does not replay a stale protected probe on reconnect', async () => {
+    const saved: Storage = {
+      ...storage,
+      probeRevision: 'first',
+      settings: {
+        type: 'S3',
+        s3Bucket: 'original',
+        objectLockDays: 30,
+        isVirtualHostedStyle: false,
+        isSkipTlsVerify: false,
+      },
+    };
+    mockDetails();
+    server.use(
+      mockApi.get('/storages', 200, { items: [saved] }),
+      mockApi.get('/storages/{storageId}', 200, saved),
+      http.post('*/api/v1/storages/:storageId/test', () => {
+        server.use(
+          mockApi.get('/storages/{storageId}', 200, {
+            ...saved,
+            probeRevision: 'second',
+            settings: {
+              type: 'S3',
+              s3Bucket: 'replacement',
+              objectLockDays: 60,
+              isVirtualHostedStyle: false,
+              isSkipTlsVerify: false,
+            },
+          }),
+        );
+        return HttpResponse.json(buildProblem('storage_test_changed', 409), { status: 409 });
+      }),
+    );
+    const view = renderScreen(<StorageScreen />);
+    await view.user.click(await screen.findByRole('button', { name: 'Test connection' }));
+    await screen.findByText('replacement');
+    await processEvent(window, 'offline');
+    await processEvent(window, 'online');
+    expect(screen.getByText('replacement')).toBeTruthy();
+    expect(screen.getByText(/Minimum deletion protection in days: 60/)).toBeTruthy();
+    expect(server.getRequests().filter((request) => request.method === 'POST')).toHaveLength(1);
+  });
+
   it('attempts an offline action once and replays nothing after reconnect', async () => {
     mockDetails();
     server.use(
@@ -394,7 +437,7 @@ describe('Request lifecycle', () => {
   });
 
   it('sends no action with replacement credentials when the session changes before dispatch', async () => {
-    activateSession({ token: 'first-session', userId: 'owner' });
+    activateSession({ userId: 'owner' });
     mockDetails();
     server.use(mockApi.get('/storages', 200, { items: [storage] }));
 
@@ -403,7 +446,7 @@ describe('Request lifecycle', () => {
 
     await act(async () => {
       fireEvent.click(test);
-      activateSession({ token: 'replacement-session', userId: 'another-owner' });
+      activateSession({ userId: 'another-owner' });
     });
 
     expect(server.getRequests().filter((request) => request.method === 'POST')).toHaveLength(0);
@@ -411,7 +454,7 @@ describe('Request lifecycle', () => {
   });
 
   it('clears cached data when the session ends', async () => {
-    activateSession({ token: 'first-session', userId: 'owner' });
+    activateSession({ userId: 'owner' });
     mockDetails();
     const action = mockApi.pending('post', '/storages/{storageId}/test');
     server.use(mockApi.get('/storages', 200, { items: [storage] }), action.handler);

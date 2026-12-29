@@ -45,8 +45,7 @@ const runFixture = async ({
     for (const file of ['package.json', 'package-lock.json'])
       await cp(resolve('../tools/pnpm', file), join(directory, 'tools/pnpm', file));
 
-    const docker = `#!${process.execPath}
-const fs = require('node:fs');
+    const docker = `const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const args = process.argv.slice(2);
@@ -63,40 +62,43 @@ if(process.env.FIXTURE_MODE === 'child-exit') { console.error('deliberate child 
 if(process.env.FIXTURE_MODE === 'success') process.exit(0);
 http.createServer((request,response)=>response.end()).listen(0,'127.0.0.1');
 `;
-    await writeFile(join(binary, 'docker'), docker, { mode: 0o755 });
+    const client = join(binary, 'docker.cjs');
+    await writeFile(client, docker);
 
     const entry = join(directory, 'fixture.mjs');
     await writeFile(
       entry,
-      `import { runBrowser } from ${JSON.stringify(pathToFileURL(resolve('tooling/runBrowser.ts')).href)}; process.exitCode = await runBrowser({ frontendRoot: ${JSON.stringify(root)}, args: ${JSON.stringify(args)}, architecture: ${JSON.stringify(architecture)}, isCi: ${JSON.stringify(isCi)}, processorCount: ${JSON.stringify(processorCount)} });`,
+      `import { runBrowser } from ${JSON.stringify(pathToFileURL(resolve('tooling/runBrowser.ts')).href)}; process.once('message',()=>process.emit('SIGINT')); process.exitCode = await runBrowser({docker:[process.execPath,${JSON.stringify(client)}], frontendRoot: ${JSON.stringify(root)}, args: ${JSON.stringify(args)}, architecture: ${JSON.stringify(architecture)}, isCi: ${JSON.stringify(isCi)}, processorCount: ${JSON.stringify(processorCount)} }); process.disconnect();`,
     );
 
     const child = spawn(process.execPath, [entry], {
       env: {
         ...process.env,
-        PATH: `${binary}:${process.env.PATH}`,
         FIXTURE_CONTAINERS: markers,
         FIXTURE_MODE: mode,
       },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
 
     let output = '';
     let runRoot: string | undefined;
-    const deadline = setTimeout(() => child.kill('SIGTERM'), 10_000);
+    const deadline = setTimeout(() => child.kill('SIGTERM'), 45_000);
 
     try {
       const exitCode = await new Promise<number | null>((resolveExit, reject) => {
         child.once('error', reject);
-        child.stdout.on('data', (chunk) => {
+        child.stdout!.on('data', (chunk) => {
           output += chunk;
           const ready = output.match(/OWNED_READY ([^\n]+)/);
           if (ready && !runRoot) {
-            runRoot = ready[1];
-            if (isInterrupt) child.kill('SIGINT');
+            runRoot = ready[1].trimEnd();
+            if (isInterrupt) {
+              if (process.platform === 'win32') child.send('interrupt');
+              else child.kill('SIGINT');
+            }
           }
         });
-        child.stderr.on('data', (chunk) => {
+        child.stderr!.on('data', (chunk) => {
           output += chunk;
         });
         child.once('exit', resolveExit);
@@ -118,6 +120,10 @@ http.createServer((request,response)=>response.end()).listen(0,'127.0.0.1');
     await rm(directory, { recursive: true, force: true });
   }
 };
+
+const browserEnvironment: { nodeArchiveSha256: { x64: string; arm64: string } } = JSON.parse(
+  await readFile('browser/environment.json', 'utf8'),
+);
 
 describe('Browser runner resource ownership', () => {
   it('rejects mismatching pnpm versions before starting Docker', async () => {
@@ -146,12 +152,12 @@ describe('Browser runner resource ownership', () => {
     {
       architecture: 'x64',
       platform: 'linux/amd64',
-      checksum: '6e1db87ef58b8819e5d5402eff1536491b18edd8eb7bee5ef7897876e88dc5ff',
+      checksum: browserEnvironment.nodeArchiveSha256.x64,
     },
     {
       architecture: 'arm64',
       platform: 'linux/arm64',
-      checksum: '724282c3b43aec998aa9527380465b45d229e021b58035f5f4f63095eabfe5d5',
+      checksum: browserEnvironment.nodeArchiveSha256.arm64,
     },
   ])(
     'selects native tools when running on $architecture',
@@ -278,6 +284,29 @@ describe('Browser shard selection', () => {
     await expect(
       runBrowser({ frontendRoot: '/missing-browser-fixture', args: ['--project=ui', ...options] }),
     ).rejects.toThrow(/Invalid browser shard|complete UI suite|Unsupported browser argument/);
+  });
+  it.each([
+    ['the complete suite', ['--project=ui']],
+    ['shard 1/3', ['--project=ui', '--shard=1/3']],
+  ])('runs the runner self-checks before %s', async (_, args) => {
+    const execution = await runFixture({ mode: 'success', args });
+
+    expect(execution.exitCode).toBe(0);
+    expect(execution.output).toContain('BROWSER_SELF_CHECKS=1');
+    expect(execution.output).toContain(
+      'node tooling/verifyBrowserShardExecution.ts && node tooling/browserInside.ts',
+    );
+  });
+  it.each(['2/3', '3/3'])('starts shard %s without the runner self-checks', async (shard) => {
+    const execution = await runFixture({
+      mode: 'success',
+      args: ['--project=ui', `--shard=${shard}`],
+    });
+
+    expect(execution.exitCode).toBe(0);
+    expect(execution.output).toContain('BROWSER_SELF_CHECKS=0');
+    expect(execution.output).not.toContain('verifyBrowserShardExecution');
+    expect(execution.output).toContain('node tooling/browserInside.ts');
   });
   it('preserves failures and cleanup for a shard', async () => {
     const failure = await runFixture({ mode: 'scenario', args: ['--project=ui', '--shard=2/3'] });

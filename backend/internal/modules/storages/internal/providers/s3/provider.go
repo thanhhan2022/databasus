@@ -4,17 +4,22 @@ import (
 	"context"
 	"io"
 
+	"databasus-backend/internal/lib/apierror"
+	"databasus-backend/internal/lib/clock"
 	"databasus-backend/internal/lib/crypto"
 	io_utils "databasus-backend/internal/lib/iox"
 	"databasus-backend/internal/modules/storages/internal/providers"
 )
 
 type Deps struct {
-	Repositories   Repositories
-	FieldEncryptor *crypto.FieldEncryptor
+	MaxPartsPerObject int
+	Clock             clock.Source
+	Repositories      Repositories
+	FieldEncryptor    *crypto.FieldEncryptor
 }
 
 type Provider struct {
+	clock          clock.Source
 	repository     *settingsRepository
 	fieldEncryptor *crypto.FieldEncryptor
 	transports     sharedTransports
@@ -25,21 +30,31 @@ type Provider struct {
 }
 
 // partLayout is how a file is split into objects. Tests shrink it, because rolling at the production
-// 15.6 GiB object boundary would need about 15 GiB per case.
+// 4800 MiB object boundary would need about 5 GiB per case.
 type partLayout struct {
+	maxPreparedSize   int64
 	innerPartSize     int
 	maxPartsPerObject int
 }
 
 func New(deps Deps) *Provider {
+	maxParts := deps.MaxPartsPerObject
+	if maxParts == 0 {
+		maxParts = defaultMaxPartsPerObject
+	}
 	return &Provider{
+		clock:          deps.Clock,
 		repository:     deps.Repositories.settings,
 		fieldEncryptor: deps.FieldEncryptor,
 		transports:     newSharedTransports(),
 		bucketRegions:  newBucketRegionCache(),
-		partLayout:     partLayout{innerPartSize: defaultInnerPartSize, maxPartsPerObject: defaultMaxPartsPerObject},
+		partLayout:     partLayout{innerPartSize: defaultInnerPartSize, maxPartsPerObject: maxParts},
 		uploadRetry:    io_utils.TransferRetryPolicySpec{MaxAttemptsWithoutProgress: 0, BaseDelay: 0},
 	}
+}
+
+func (p *Provider) RequiresRegisteredCleanup() bool {
+	return true
 }
 
 func (p *Provider) GetType() providers.Type {
@@ -56,16 +71,35 @@ func (p *Provider) Validate(settings providers.Settings) error {
 		return err
 	}
 
+	if s3Settings.ObjectLockDays != nil {
+		if _, err := getDeadline(p.clock.Now(), *s3Settings.ObjectLockDays); err != nil {
+			return providers.NewInvalidSettingError(
+				"objectLockDays",
+				"must be positive and produce a valid retention date",
+			)
+		}
+	}
+
 	if s3Settings.Bucket == "" {
 		return providers.NewInvalidSettingError("s3Bucket", "is required")
 	}
 
+	var fields []apierror.FieldError
+
+	if _, problem := s3Settings.getValidatedEndpoint(); problem != nil {
+		fields = append(fields, *problem)
+	}
+
 	if s3Settings.AccessKey == "" {
-		return providers.NewInvalidSettingError("s3AccessKey", "is required")
+		fields = append(fields, apierror.FieldError{Field: "settings.s3AccessKey", Detail: "is required"})
 	}
 
 	if s3Settings.SecretKey == "" {
-		return providers.NewInvalidSettingError("s3SecretKey", "is required")
+		fields = append(fields, apierror.FieldError{Field: "settings.s3SecretKey", Detail: "is required"})
+	}
+
+	if len(fields) > 0 {
+		return apierror.NewInvalidFieldsProblem(fields)
 	}
 
 	return nil
@@ -105,7 +139,8 @@ func (p *Provider) SaveFile(ctx context.Context, file providers.FileAccess, cont
 		return err
 	}
 
-	return targetBucket.saveFile(ctx, file.Logger, file.FileName, content)
+	targetBucket.recordDeadline = file.RecordDeadline
+	return targetBucket.saveFile(ctx, file, content)
 }
 
 func (p *Provider) OpenFile(ctx context.Context, file providers.FileAccess) (io.ReadCloser, error) {
@@ -123,7 +158,7 @@ func (p *Provider) DeleteFile(ctx context.Context, file providers.FileAccess) er
 		return err
 	}
 
-	return targetBucket.deleteFile(ctx, file.Logger, file.FileName)
+	return targetBucket.deleteFile(ctx, file)
 }
 
 func (p *Provider) TestConnection(ctx context.Context, location providers.Location) error {

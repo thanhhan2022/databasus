@@ -8,38 +8,42 @@ import (
 
 	"databasus-backend/internal/lib/audit"
 	"databasus-backend/internal/lib/clock"
-	"databasus-backend/internal/lib/crypto"
 	"databasus-backend/internal/lib/database"
+	"databasus-backend/internal/lib/httpserver"
 	"databasus-backend/internal/lib/mailer"
 	"databasus-backend/internal/lib/ratelimit"
 	"databasus-backend/internal/modules/users/internal/accounts"
+	"databasus-backend/internal/modules/users/internal/authenticator"
 	"databasus-backend/internal/modules/users/internal/oauth"
+	"databasus-backend/internal/modules/users/internal/sessions"
 	"databasus-backend/internal/modules/users/internal/settings"
 	"databasus-backend/internal/modules/users/internal/turnstile"
 )
 
 type Deps struct {
-	Repositories Repositories
-	Transactor   *database.Transactor
-	Clock        clock.Source
-	MasterKey    *crypto.MasterKey
-	Accounts     *accounts.Service
-	Settings     *settings.Service
-	AuditLog     *audit.Log
-	Mailer       mailer.Sender
-	RateLimiter  ratelimit.Counter
-	Turnstile    *turnstile.Client
-	GitHub       *oauth.GitHub
-	Google       *oauth.Google
-	Logger       *slog.Logger
+	Repositories  Repositories
+	Transactor    *database.Transactor
+	Clock         clock.Source
+	Sessions      *sessions.Service
+	Accounts      *accounts.Service
+	Authenticator *authenticator.Service
+	Settings      *settings.Service
+	AuditLog      *audit.Log
+	Mailer        mailer.Sender
+	RateLimiter   ratelimit.Counter
+	Turnstile     *turnstile.Client
+	GitHub        *oauth.GitHub
+	Google        *oauth.Google
+	Logger        *slog.Logger
 }
 
 type Service struct {
 	pendingSignIns *pendingSignInRepository
 	transactor     *database.Transactor
 	clock          clock.Source
-	sessions       sessionTokens
+	sessions       *sessions.Service
 	accounts       *accounts.Service
+	authenticator  *authenticator.Service
 	settings       *settings.Service
 	auditLog       *audit.Log
 	mailer         mailer.Sender
@@ -48,38 +52,44 @@ type Service struct {
 	gitHub         *oauth.GitHub
 	google         *oauth.Google
 	logger         *slog.Logger
+
+	invitationHandlers []SigningUpByInvitationHandler
 }
 
 func NewService(deps Deps) *Service {
 	return &Service{
-		pendingSignIns: deps.Repositories.pendingSignIns,
-		transactor:     deps.Transactor,
-		clock:          deps.Clock,
-		sessions:       sessionTokens{masterKey: deps.MasterKey, clock: deps.Clock},
-		accounts:       deps.Accounts,
-		settings:       deps.Settings,
-		auditLog:       deps.AuditLog,
-		mailer:         deps.Mailer,
-		rateLimiter:    deps.RateLimiter,
-		turnstile:      deps.Turnstile,
-		gitHub:         deps.GitHub,
-		google:         deps.Google,
-		logger:         deps.Logger,
+		pendingSignIns:     deps.Repositories.pendingSignIns,
+		transactor:         deps.Transactor,
+		clock:              deps.Clock,
+		sessions:           deps.Sessions,
+		accounts:           deps.Accounts,
+		authenticator:      deps.Authenticator,
+		settings:           deps.Settings,
+		auditLog:           deps.AuditLog,
+		mailer:             deps.Mailer,
+		rateLimiter:        deps.RateLimiter,
+		turnstile:          deps.Turnstile,
+		gitHub:             deps.GitHub,
+		google:             deps.Google,
+		logger:             deps.Logger,
+		invitationHandlers: nil,
 	}
 }
 
-// Session is a signed-in user with the token the operation returns once.
+// Session is a signed-in user with the token that only the cookie of the completing response carries.
 type Session struct {
 	UserID uuid.UUID
-	Email  string
 	Token  string
 }
 
-// PendingSignInView names the pending sign-in that the emailed code completes and the address the
-// code went to.
+// PendingSignInView names the pending sign-in, the address of its user and what it waits for. Setup
+// carries the new secret only for a pending sign-in that waits for an app setup, and only in the
+// answer of the password step that started it.
 type PendingSignInView struct {
 	PendingSignInID uuid.UUID
 	Email           string
+	Kind            PendingSignInKind
+	Setup           *authenticator.StartedAuthenticatorAppSetup
 }
 
 // SignInOutcome holds exactly one of a session and a pending sign-in.
@@ -89,7 +99,9 @@ type SignInOutcome struct {
 }
 
 type SignInOptions struct {
-	HasAnyUser bool
+	InstallationType   string
+	HasAnyUser         bool
+	IsRegistrationOpen bool
 }
 
 func (s *Service) GetSignInOptions(ctx context.Context) (SignInOptions, error) {
@@ -98,18 +110,45 @@ func (s *Service) GetSignInOptions(ctx context.Context) (SignInOptions, error) {
 		return SignInOptions{}, err
 	}
 
-	return SignInOptions{HasAnyUser: hasAnyUser}, nil
-}
-
-// completeSignIn records the sign-in where access is granted: the password step with one factor,
-// the code step with two.
-func (s *Service) completeSignIn(ctx context.Context, user accounts.UserRecord) (Session, error) {
-	session, err := s.issueSession(user)
+	instanceSettings, err := s.settings.GetInstanceSettings(ctx)
 	if err != nil {
-		return Session{}, err
+		return SignInOptions{}, err
 	}
 
-	err = s.recordAuditEvent(ctx, user, "User signed in with email: "+user.Email)
+	return SignInOptions{
+		InstallationType:   instanceSettings.InstallationType,
+		HasAnyUser:         hasAnyUser,
+		IsRegistrationOpen: instanceSettings.IsAllowExternalRegistrations,
+	}, nil
+}
+
+// A password replacement or a deactivation that committed after the password proof refuses the
+// sign-in, and one that commits later waits for this transaction and ends the new session with the
+// others.
+func (s *Service) completeSignIn(ctx context.Context, user accounts.UserRecord) (Session, error) {
+	var session Session
+
+	err := s.transactor.Transaction(ctx, func(ctx context.Context) error {
+		current, isFound, err := s.accounts.GetRecordHeldUntilCommit(ctx, user.ID)
+		if err != nil {
+			return err
+		}
+
+		if !isFound || current.PasswordVersion != user.PasswordVersion {
+			return ErrPasswordIncorrect
+		}
+
+		if !current.IsActive() {
+			return ErrUserDeactivated
+		}
+
+		session, err = s.issueSession(ctx, current)
+		if err != nil {
+			return err
+		}
+
+		return s.recordAuditEvent(ctx, current, "User signed in with email: "+current.Email)
+	})
 	if err != nil {
 		return Session{}, err
 	}
@@ -119,13 +158,15 @@ func (s *Service) completeSignIn(ctx context.Context, user accounts.UserRecord) 
 	return session, nil
 }
 
-func (s *Service) issueSession(user accounts.UserRecord) (Session, error) {
-	token, err := s.sessions.issue(user)
+func (s *Service) issueSession(ctx context.Context, user accounts.UserRecord) (Session, error) {
+	device := sessions.ClassifyDevice(httpserver.GetClientUserAgent(ctx))
+
+	issued, err := s.sessions.Issue(ctx, user.ID, device)
 	if err != nil {
 		return Session{}, err
 	}
 
-	return Session{UserID: user.ID, Email: user.Email, Token: token}, nil
+	return Session{UserID: user.ID, Token: issued.Token}, nil
 }
 
 func (s *Service) checkRegistrationOpen(ctx context.Context) error {

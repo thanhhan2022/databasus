@@ -170,7 +170,7 @@ func TestTwoFactorSignIn(t *testing.T) {
 			verified := verifySignInCode(t, app, pending.PendingSignInId, readLatestMailedCode(t, app, admin.Email))
 			require.Equal(t, http.StatusOK, verified.StatusCode(), string(verified.Body))
 
-			currentClient := app.NewSessionClient(t, verified.JSON200.Token)
+			currentClient := app.NewSessionClient(t, apiclient.GetSessionToken(t, verified.HTTPResponse))
 			changed := changeUserPassword(t, currentClient, admin.UserID, apptest.TestPassword)
 			require.Equal(t, http.StatusNoContent, changed.StatusCode(), string(changed.Body))
 		}
@@ -272,7 +272,11 @@ func TestVerifySignInCode(t *testing.T) {
 		require.Equal(t, http.StatusOK, response.StatusCode(), string(response.Body))
 		assert.Equal(t, admin.UserID, response.JSON200.UserId)
 
-		readUser := getUser(t, app.NewSessionClient(t, response.JSON200.Token), admin.UserID)
+		readUser := getUser(
+			t,
+			app.NewSessionClient(t, apiclient.GetSessionToken(t, response.HTTPResponse)),
+			admin.UserID,
+		)
 		require.Equal(t, http.StatusOK, readUser.StatusCode(), string(readUser.Body))
 	})
 
@@ -433,7 +437,11 @@ func TestVerifySignInCode(t *testing.T) {
 
 		app, admin := newTwoFactorApp(t)
 		pendingSignIn := startTwoFactorSignIn(t, app, admin.Email)
-		require.Equal(t, http.StatusOK, updateInstanceSettings(t, admin.Client, defaultSettingsUpdate()).StatusCode())
+		require.Equal(
+			t,
+			http.StatusOK,
+			updateInstanceSettings(t, admin.Client, openRegistrationSettingsUpdate()).StatusCode(),
+		)
 
 		response := verifySignInCode(t, app, pendingSignIn.PendingSignInId, readLatestMailedCode(t, app, admin.Email))
 
@@ -542,7 +550,11 @@ func TestResendSignInCode(t *testing.T) {
 		require.Equal(
 			t,
 			http.StatusOK,
-			getUser(t, app.NewSessionClient(t, freshVerified.JSON200.Token), admin.UserID).StatusCode(),
+			getUser(
+				t,
+				app.NewSessionClient(t, apiclient.GetSessionToken(t, freshVerified.HTTPResponse)),
+				admin.UserID,
+			).StatusCode(),
 		)
 	})
 
@@ -625,7 +637,7 @@ func requireTwoFactorAfterMailServerLoss(t *testing.T, app *apptest.App, admin a
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, readSettings.StatusCode(), string(readSettings.Body))
 
-	app.ExecuteSQL(t, "UPDATE users_settings SET is_two_factor_auth_required = TRUE")
+	app.ExecuteSQL(t, "UPDATE users_settings SET two_factor_requirement = 'EMAIL'")
 }
 
 // newTwoFactorApp builds an instance whose administrator turned the second factor on.
@@ -634,8 +646,8 @@ func newTwoFactorApp(t *testing.T, options ...apptest.Option) (*apptest.App, app
 
 	app := apptest.New(t, options...)
 	admin := app.CreateAdmin(t)
-	twoFactorUpdate := defaultSettingsUpdate()
-	twoFactorUpdate.IsTwoFactorAuthRequired = true
+	twoFactorUpdate := openRegistrationSettingsUpdate()
+	twoFactorUpdate.TwoFactorRequirement = apiclient.TwoFactorRequirementEMAIL
 
 	response := updateInstanceSettings(t, admin.Client, twoFactorUpdate)
 	require.Equal(t, http.StatusOK, response.StatusCode(), string(response.Body))
@@ -652,6 +664,12 @@ func startTwoFactorSignIn(t *testing.T, app *apptest.App, email string) apiclien
 func startTwoFactorSignInWithAnswer(t *testing.T, app *apptest.App, email string) apiclient.SignInCodeRequired {
 	t.Helper()
 
+	return requireCodeRequired(t, signInWithTurnstileAnswer(t, app, email))
+}
+
+func signInWithTurnstileAnswer(t *testing.T, app *apptest.App, email string) *apiclient.SignInResponse {
+	t.Helper()
+
 	password := apptest.TestPassword
 	answer := apptest.TurnstileValidAnswer
 
@@ -662,7 +680,7 @@ func startTwoFactorSignInWithAnswer(t *testing.T, app *apptest.App, email string
 	})
 	require.NoError(t, err)
 
-	return requireCodeRequired(t, response)
+	return response
 }
 
 func requireCodeRequired(t *testing.T, response *apiclient.SignInResponse) apiclient.SignInCodeRequired {

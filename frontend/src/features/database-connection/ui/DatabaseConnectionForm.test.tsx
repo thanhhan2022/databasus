@@ -16,9 +16,10 @@ import {
   renderEditableForm,
 } from '@/features/database-connection/ui/connectionForm.fixture';
 import { DatabaseConnectionForm } from '@/features/database-connection/ui/DatabaseConnectionForm';
-import { API_BASE_PATH, type ApiComponents } from '@/shared/api';
+import { API_BASE_PATH, ApiError, type ApiComponents } from '@/shared/api';
 import { useLocale } from '@/shared/i18n';
 import { en } from '@/shared/i18n/locales/en';
+import { ru } from '@/shared/i18n/locales/ru';
 import { buildProblem, mockApi, setUpMockApi } from '@/shared/lib/test/mockApi';
 import { watchNoticeTimer } from '@/shared/lib/test/noticeTimer';
 import { renderScreen } from '@/shared/lib/test/renderScreen';
@@ -28,6 +29,14 @@ const mockServer = setUpMockApi();
 
 const savedMysqlSettings: DatabaseSettings = {
   ...createDefaultDatabaseSettings(DatabaseType.MYSQL),
+  password: undefined,
+  host: 'db.example.com',
+  username: 'backup',
+  database: 'shop',
+};
+
+const savedLogicalSettings: DatabaseSettings = {
+  ...createDefaultDatabaseSettings(DatabaseType.POSTGRES_LOGICAL),
   password: undefined,
   host: 'db.example.com',
   username: 'backup',
@@ -69,12 +78,15 @@ describe('DatabaseConnectionForm', () => {
     expect(sentTests[0].settings).not.toHaveProperty('password');
   });
 
-  it('shows the reason and the server error when a physical test fails', async () => {
+  it('shows the steps without the server fallback text when a physical test fails', async () => {
+    const pgHbaServerReason =
+      'pg_hba.conf has no replication entry for user "backup". ' +
+      'Add "host replication backup all scram-sha-256" to pg_hba.conf and reload PostgreSQL';
     mockServer.use(
       mockApi.post('/database-tests', 200, {
         isConnected: false,
         reason: 'PG_HBA_NO_ENTRY',
-        error: 'no pg_hba.conf entry for replication connection from host "10.0.0.5"',
+        error: pgHbaServerReason,
       }),
     );
     renderEditableForm(buildEditDraft(savedPhysicalSettings));
@@ -82,11 +94,101 @@ describe('DatabaseConnectionForm', () => {
     clickTest();
 
     expect(await screen.findByText('Replication is not allowed from this host')).toBeTruthy();
-    expect(
-      screen.getByText('no pg_hba.conf entry for replication connection from host "10.0.0.5"'),
-    ).toBeTruthy();
+    expect(screen.queryByText(pgHbaServerReason)).toBeNull();
     expect(screen.queryByText(/IP whitelist/)).toBeNull();
     expect(screen.queryByRole('button', { name: 'Submit draft' })).toBeNull();
+  });
+
+  it('shows the server reason when a physical test cannot connect', async () => {
+    const connectionServerReason = 'dial tcp 10.0.0.5:5432: connect: connection refused';
+    mockServer.use(
+      mockApi.post('/database-tests', 200, {
+        isConnected: false,
+        reason: 'CONNECTION_FAILED',
+        error: connectionServerReason,
+      }),
+    );
+    renderEditableForm(buildEditDraft(savedPhysicalSettings));
+
+    clickTest();
+
+    expect(await screen.findByText('Could not connect')).toBeTruthy();
+    expect(screen.getByText(connectionServerReason)).toBeTruthy();
+  });
+
+  it('explains that Neon supports only logical backups when a physical test is refused for Neon', async () => {
+    mockServer.use(
+      mockApi.post('/database-tests', 200, {
+        isConnected: false,
+        reason: 'PHYSICAL_REPLICATION_UNSUPPORTED',
+        error: 'Neon supports only logical backups: it accepts no physical replication connections',
+      }),
+    );
+    renderEditableForm(buildEditDraft(savedPhysicalSettings));
+
+    clickTest();
+
+    expect(await screen.findByText('Neon supports only logical backups')).toBeTruthy();
+    expect(screen.getByText(/Add it again with the Logical backup type/)).toBeTruthy();
+    expect(screen.queryByText(/pg_hba\.conf/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Submit draft' })).toBeNull();
+  });
+
+  it('tells to add the database as MongoDB when a logical test finds DocumentDB collections', async () => {
+    const documentdbServerReason =
+      'This database stores DocumentDB collections, which a PostgreSQL backup cannot restore. ' +
+      'Add it to Databasus as MongoDB, using the address of its MongoDB-compatible gateway.';
+    mockServer.use(
+      mockApi.post('/database-tests', 200, {
+        isConnected: false,
+        reason: 'DOCUMENTDB_COLLECTIONS',
+        error: documentdbServerReason,
+      }),
+    );
+
+    const LanguageSwitch = () => {
+      const { setLocale } = useLocale();
+
+      return <button onClick={() => setLocale('ru')}>Switch language</button>;
+    };
+
+    renderScreen(
+      <>
+        <LanguageSwitch />
+        <DatabaseConnectionForm
+          draft={buildEditDraft({ ...savedLogicalSettings, password: 'typed' })}
+          onDraftChange={() => {}}
+          onSubmit={() => {}}
+          submitLabel="Submit draft"
+        />
+      </>,
+    );
+
+    clickTest();
+
+    const englishTitle = await screen.findByText('Use MongoDB for this database');
+    expect(
+      screen.getByText(en.databases.logicalConnectionErrors.documentdbCollections.summary),
+    ).toBeTruthy();
+    expect(screen.queryByText(documentdbServerReason)).toBeNull();
+    expect(screen.queryByText(en.databases.edit.ipWhitelistHint)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Submit draft' })).toBeNull();
+
+    const cardText = englishTitle.closest('[role="alert"]')?.textContent ?? '';
+    for (const internalName of ['FerretDB', 'pg_dump', 'pg_restore', 'psql']) {
+      expect(cardText).not.toContain(internalName);
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'Switch language' }));
+
+    expect(
+      await screen.findByText(ru.databases.logicalConnectionErrors.documentdbCollections.title),
+    ).toBeTruthy();
+    expect(screen.queryByText('Use MongoDB for this database')).toBeNull();
+    expect(screen.getByDisplayValue('db.example.com')).toBeTruthy();
+    expect(screen.getByDisplayValue('backup')).toBeTruthy();
+    expect(screen.getByDisplayValue('shop')).toBeTruthy();
+    expect(screen.getByDisplayValue('typed')).toBeTruthy();
   });
 
   it('reports a classified failure and its removal to the wizard', async () => {
@@ -198,12 +300,37 @@ describe('DatabaseConnectionForm', () => {
     expect(document.activeElement).toBe(importControl);
   });
 
+  it('fills the direct host with no message when a Neon pooler string is imported', async () => {
+    renderEditableForm(buildCreateDraft(savedLogicalSettings));
+    stubClipboard(
+      async () =>
+        'postgresql://owner:secret@ep-young-dew-123456-pooler.c-8.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Parse from clipboard' }));
+
+    await waitFor(() =>
+      expect(getHostInput().value).toBe('ep-young-dew-123456.c-8.us-east-2.aws.neon.tech'),
+    );
+    expect((screen.getByLabelText('Username') as HTMLInputElement).value).toBe('owner');
+    expect(screen.queryByText(/pooler/i)).toBeNull();
+  });
+
+  it('keeps a Neon pooler host typed into the host field', () => {
+    renderEditableForm(buildCreateDraft(savedLogicalSettings));
+    const typedPoolerHost = 'ep-young-dew-123456-pooler.c-8.us-east-2.aws.neon.tech';
+
+    fireEvent.change(getHostInput(), { target: { value: typedPoolerHost } });
+
+    expect(getHostInput().value).toBe(typedPoolerHost);
+  });
+
   it('offers a manual paste when the clipboard API is unavailable and imports the pasted string', async () => {
     renderEditableForm(buildCreateDraft(savedMysqlSettings));
     stubClipboardUnavailable();
 
     fireEvent.click(screen.getByRole('button', { name: 'Parse from clipboard' }));
-    fireEvent.change(await screen.findByPlaceholderText('Paste your connection string here...'), {
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Paste from clipboard' }), {
       target: { value: 'mysql://user:secret@pasted.example.com:3306/shop' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
@@ -542,5 +669,219 @@ describe('DatabaseConnectionForm address change', () => {
     changeField('Host', 'moved.example.com');
 
     expect(screen.queryByText(addressChangedMessage)).toBeNull();
+  });
+});
+
+describe('DatabaseConnectionForm with a source without a slot WAL limit', () => {
+  const slotWalLimitCopy = en.databases.slotWalLimit;
+
+  const missingLimitResult = {
+    isConnected: false,
+    reason: 'NO_SLOT_WAL_LIMIT',
+    error: 'max_slot_wal_keep_size is -1 on this server',
+  } as const;
+
+  const unsettableCheck: ApiComponents['schemas']['SlotWalLimitCheck'] = {
+    isLimitSet: false,
+    proposedLimitBytes: 10 * 1024 * 1024 * 1024,
+    canSetLimit: false,
+    hasOtherSlots: false,
+    isOtherSlotAboveProposedLimit: false,
+    isManagedService: false,
+  };
+
+  const mockTestResultsInOrder = (...results: ApiComponents['schemas']['DatabaseTestResult'][]) => {
+    const sentTests: ApiComponents['schemas']['DatabaseSettingsTarget'][] = [];
+    mockServer.use(
+      http.post(`*${API_BASE_PATH}/database-tests`, async ({ request }) => {
+        sentTests.push(
+          (await request.json()) as ApiComponents['schemas']['DatabaseSettingsTarget'],
+        );
+
+        return HttpResponse.json(results[Math.min(sentTests.length, results.length) - 1]);
+      }),
+    );
+
+    return sentTests;
+  };
+
+  const mockChecks = () => {
+    const sentChecks: ApiComponents['schemas']['DatabaseSettingsTarget'][] = [];
+    mockServer.use(
+      http.post(`*${API_BASE_PATH}/slot-wal-limit-checks`, async ({ request }) => {
+        sentChecks.push(
+          (await request.json()) as ApiComponents['schemas']['DatabaseSettingsTarget'],
+        );
+
+        return HttpResponse.json(unsettableCheck);
+      }),
+    );
+
+    return sentChecks;
+  };
+
+  const findDialog = () => screen.findByRole('dialog', { name: slotWalLimitCopy.title });
+
+  const clickCheckAgain = () =>
+    fireEvent.click(screen.getByRole('button', { name: slotWalLimitCopy.checkAgain }));
+
+  const physicalCreateSettings: DatabaseSettings = {
+    ...createDefaultDatabaseSettings(DatabaseType.POSTGRES_PHYSICAL),
+    host: 'db.example.com',
+    username: 'postgres',
+    password: 'admin-secret',
+  };
+
+  it('opens the dialog after a failed test and keeps the entered values', async () => {
+    mockTestResultsInOrder(missingLimitResult);
+    mockChecks();
+    renderEditableForm(buildCreateDraft(physicalCreateSettings));
+
+    clickTest();
+
+    expect(await findDialog()).toBeTruthy();
+    expect(screen.getByText(slotWalLimitCopy.explanation)).toBeTruthy();
+    expect(screen.queryByText(missingLimitResult.error)).toBeNull();
+    expect(screen.queryByText(/Could not connect/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Submit draft' })).toBeNull();
+    expect(getHostInput().value).toBe('db.example.com');
+  });
+
+  it('leaves one sentence after closing and opens the dialog again with a new check', async () => {
+    mockTestResultsInOrder(missingLimitResult);
+    const sentChecks = mockChecks();
+    renderEditableForm(buildCreateDraft(physicalCreateSettings));
+    clickTest();
+    await findDialog();
+    await screen.findByText(slotWalLimitCopy.instructions.runAsSuperuser);
+
+    const [, footerCloseButton] = screen.getAllByRole('button', { name: 'Close' });
+    fireEvent.click(footerCloseButton);
+
+    expect(await screen.findByText(slotWalLimitCopy.formNotice)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.queryByRole('button', { name: 'Submit draft' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: slotWalLimitCopy.howToSet }));
+
+    expect(await findDialog()).toBeTruthy();
+    await waitFor(() => expect(sentChecks).toHaveLength(2));
+  });
+
+  it('closes the dialog and offers saving when Check again passes', async () => {
+    mockTestResultsInOrder(missingLimitResult, { isConnected: true });
+    mockChecks();
+    renderEditableForm(buildCreateDraft(physicalCreateSettings));
+    clickTest();
+    await findDialog();
+    await screen.findByText(slotWalLimitCopy.instructions.runAsSuperuser);
+
+    clickCheckAgain();
+
+    expect(await screen.findByRole('button', { name: 'Submit draft' })).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.queryByText(slotWalLimitCopy.formNotice)).toBeNull();
+  });
+
+  it('keeps the dialog open when Check again still finds no limit', async () => {
+    const sentTests = mockTestResultsInOrder(missingLimitResult);
+    mockChecks();
+    renderEditableForm(buildCreateDraft(physicalCreateSettings));
+    clickTest();
+    await findDialog();
+    await screen.findByText(slotWalLimitCopy.instructions.runAsSuperuser);
+
+    clickCheckAgain();
+
+    expect(await screen.findByText(slotWalLimitCopy.stillMissing)).toBeTruthy();
+    expect(sentTests).toHaveLength(2);
+    expect(screen.getByRole('dialog', { name: slotWalLimitCopy.title })).toBeTruthy();
+  });
+
+  it('closes the dialog and shows another failure in the form', async () => {
+    mockTestResultsInOrder(missingLimitResult, {
+      isConnected: false,
+      reason: 'BAD_CREDENTIALS',
+      error: 'password authentication failed',
+    });
+    mockChecks();
+    renderEditableForm(buildCreateDraft(physicalCreateSettings));
+    clickTest();
+    await findDialog();
+    await screen.findByText(slotWalLimitCopy.instructions.runAsSuperuser);
+
+    clickCheckAgain();
+
+    expect(
+      await screen.findByText(en.databases.physicalConnectionErrors.badCredentials.title),
+    ).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.queryByText(slotWalLimitCopy.formNotice)).toBeNull();
+  });
+
+  it('sets the limit and retests until the form offers saving', async () => {
+    mockTestResultsInOrder(missingLimitResult, { isConnected: true });
+    mockServer.use(
+      mockApi.post('/slot-wal-limit-checks', 200, { ...unsettableCheck, canSetLimit: true }),
+      mockApi.post('/slot-wal-limits', 201, { limitBytes: unsettableCheck.proposedLimitBytes }),
+    );
+    renderEditableForm(buildCreateDraft(physicalCreateSettings));
+    clickTest();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Set 10 GB limit' }));
+
+    expect(await screen.findByRole('button', { name: 'Submit draft' })).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('checks the saved database with its stored secrets when its connection section is tested', async () => {
+    mockTestResultsInOrder(missingLimitResult);
+    const sentChecks = mockChecks();
+    renderEditableForm(buildEditDraft(savedPhysicalSettings));
+
+    clickTest();
+
+    await findDialog();
+    await waitFor(() => expect(sentChecks).toHaveLength(1));
+    expect(sentChecks[0].databaseId).toBe('database-id');
+    expect(sentChecks[0].settings).not.toHaveProperty('password');
+  });
+
+  it('opens the dialog without a connection failure when a save is refused for the limit', async () => {
+    mockTestResultsInOrder({ isConnected: true });
+    mockChecks();
+    renderEditableForm(buildEditDraft(savedPhysicalSettings), () => {
+      throw new ApiError({ code: 'slot_wal_limit_missing', status: 400 });
+    });
+    clickTest();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Submit draft' }));
+
+    expect(await findDialog()).toBeTruthy();
+    expect(screen.queryByText(/Could not connect/)).toBeNull();
+    expect(screen.queryByText(en.errors.slotWalLimitMissing)).toBeNull();
+    expect(getHostInput().value).toBe('db.example.com');
+  });
+
+  it('leaves one notice after a refused save, a failing Check again and a closed dialog', async () => {
+    mockTestResultsInOrder({ isConnected: true }, missingLimitResult);
+    mockChecks();
+    renderEditableForm(buildEditDraft(savedPhysicalSettings), () => {
+      throw new ApiError({ code: 'slot_wal_limit_missing', status: 400 });
+    });
+    clickTest();
+    fireEvent.click(await screen.findByRole('button', { name: 'Submit draft' }));
+    await findDialog();
+    await screen.findByText(slotWalLimitCopy.instructions.runAsSuperuser);
+
+    clickCheckAgain();
+    await screen.findByText(slotWalLimitCopy.stillMissing);
+    const [, footerCloseButton] = screen.getAllByRole('button', { name: 'Close' });
+    fireEvent.click(footerCloseButton);
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.getAllByRole('button', { name: slotWalLimitCopy.howToSet })).toHaveLength(1);
+    expect(screen.getAllByText(slotWalLimitCopy.formNotice)).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: 'Submit draft' })).toBeNull();
   });
 });

@@ -32,14 +32,16 @@ var (
 	signedURLSecretPattern = regexp.MustCompile(
 		`(?i)([?&](?:amp;)?(?:sig|signature|awsaccesskeyid|googleaccessid|x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential))=)[^&\s"'<>]*`,
 	)
+	// AWS Signature Version 4 puts the access key and the signature after the scheme as
+	// "Credential=..." and "Signature=..." pairs of an Authorization header.
 	keyValueSecretPattern = regexp.MustCompile(
-		`(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)\s*=\s*\S+`,
+		`(?i)\b(password|passwd|secret|token|api[_-]?key|authorization|credential|signature)\s*=\s*\S+`,
 	)
 	// Header-shaped secrets use a colon, not "=", so the key=value pattern never sees them. The auth
 	// scheme is kept because knowing which one was sent is diagnostic; the credential is not.
 	headerSecretPattern = regexp.MustCompile(
 		`(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)(\s*:\s*)` +
-			`((?:bearer|basic|digest|token)\s+)?(\S+)`,
+			`((?:bearer|basic|digest|token|aws4-hmac-sha256)\s+)?(\S+)`,
 	)
 	emailPattern = regexp.MustCompile(`[\w.+-]+@[\w-]+(?:\.[\w-]+)+`)
 )
@@ -109,6 +111,18 @@ func redactAttr(attr slog.Attr) slog.Attr {
 // where the sink's redaction never runs but the same rules still have to hold.
 func Redact(message string) string {
 	return redactMessage(message)
+}
+
+// RedactError is an error's text to persist outside a log record, such as the last error a screen
+// shows later: redacted as Redact does and cut to maxRunes runes, so it fits its column. It counts
+// runes, because a multi-byte character cut in half makes PostgreSQL reject the whole update.
+func RedactError(err error, maxRunes int) string {
+	message := []rune(redactMessage(err.Error()))
+	if len(message) > maxRunes {
+		message = message[:maxRunes]
+	}
+
+	return string(message)
 }
 
 // Credentials and addresses reach the message through fmt.Sprintf at call sites - audit messages

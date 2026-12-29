@@ -14,10 +14,81 @@ import (
 
 	"databasus-backend/internal/lib/background"
 	"databasus-backend/internal/lib/testwait"
+	"databasus-backend/internal/modules/storages/internal/providers"
+	"databasus-backend/internal/modules/storages/internal/providers/providertest"
+	"databasus-backend/internal/modules/storages/internal/providers/s3"
 )
 
 func TestRunPass(t *testing.T) {
 	t.Parallel()
+	t.Run("rejects cleanup progress after lease expiry and reassignment", func(t *testing.T) {
+		t.Parallel()
+		files := newTestFiles(t)
+		ref := StoredFileReference{StorageID: files.createStorage(t), FileName: "backup"}
+		files.requestDeletions(t, ref)
+		claim := func() deletionCheckpoint {
+			claimed, err := files.job.claimDue(t.Context(), files.clock.Now())
+			require.NoError(t, err)
+			require.Len(t, claimed, 1)
+			return deletionCheckpoint{store: files.store, pending: claimed[0]}
+		}
+
+		bucket := &providertest.S3Bucket{}
+		encryptor := providertest.NewFieldEncryptor(t)
+		provider := s3.New(
+			s3.Deps{
+				Clock:             files.clock,
+				FieldEncryptor:    encryptor,
+				MaxPartsPerObject: 0,
+				Repositories:      s3.Repositories{},
+			},
+		)
+		location := providers.Location{StorageID: ref.StorageID, Settings: s3.Settings{
+			Bucket:   "backups",
+			Region:   "us-east-1",
+			Endpoint: bucket.Start(t).URL,
+			AccessKey: providertest.Encrypt(
+				t,
+				encryptor,
+				"access",
+			),
+			SecretKey: providertest.Encrypt(t, encryptor, "secret"),
+		}}
+		remove := func(checkpoint deletionCheckpoint) error {
+			return provider.DeleteFile(
+				t.Context(),
+				providers.FileAccess{
+					Location:   location,
+					FileName:   ref.FileName,
+					Checkpoint: checkpoint,
+					Logger:     providertest.NewDiscardLogger(),
+				},
+			)
+		}
+
+		stale := claim()
+		require.NoError(t, remove(stale))
+		initial, found, err := stale.Load(t.Context())
+		require.NoError(t, err)
+		require.True(t, found)
+		bucket.Versioning = "Unversioned"
+		bucket.Versions = []providertest.S3Object{{Key: ref.FileName}}
+		files.clock.Advance(time.Hour)
+		checkExpired := func() {
+			require.ErrorContains(t, remove(stale), "cleanup claim expired")
+			saved, found, err := stale.Load(t.Context())
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, initial, saved)
+			require.Empty(t, bucket.Deleted)
+		}
+		checkExpired()
+		current := claim()
+		checkExpired()
+
+		require.NoError(t, remove(current))
+		require.Empty(t, bucket.Versions)
+	})
 
 	t.Run("drains several batches before the periodic tick when cleanup is requested", func(t *testing.T) {
 		t.Parallel()
@@ -345,25 +416,5 @@ func TestGetRetryDelay(t *testing.T) {
 		assert.Equal(t, 40*time.Millisecond, job.getRetryDelay(3))
 		assert.Equal(t, 40*time.Millisecond, job.getRetryDelay(9))
 		assert.Equal(t, 40*time.Millisecond, job.getRetryDelay(500), "an overflowing exponent still lands on the cap")
-	})
-}
-
-func TestSanitizeError(t *testing.T) {
-	t.Parallel()
-
-	t.Run("removes credentials", func(t *testing.T) {
-		t.Parallel()
-
-		sanitized := sanitizeError(errors.New("dial postgres://admin:hunter2@db:5432 failed"))
-
-		assert.NotContains(t, sanitized, "hunter2")
-	})
-
-	t.Run("bounds the length", func(t *testing.T) {
-		t.Parallel()
-
-		truncated := sanitizeError(errors.New(strings.Repeat("x", maxPersistedErrorLength*2)))
-
-		assert.Len(t, truncated, maxPersistedErrorLength)
 	})
 }

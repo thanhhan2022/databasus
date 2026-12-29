@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"databasus-backend/internal/agent/containerexec"
 	"databasus-backend/internal/engines/postgresql/logical/pgrestore"
 )
 
@@ -21,7 +22,7 @@ func NewRestorer(log *slog.Logger) *Restorer {
 // No host bind mount: the decrypted dump never touches the agent host.
 func (r *Restorer) StageBackupViaExec(
 	ctx context.Context,
-	exec ExecRunner,
+	exec containerexec.Runner,
 	body io.Reader,
 	destPath string,
 ) error {
@@ -39,27 +40,36 @@ func (r *Restorer) StageBackupViaExec(
 	return nil
 }
 
+func (spec PgRestoreSpec) getListPath() string {
+	return spec.ArchivePath + ".list"
+}
+
 func (r *Restorer) RunPgRestore(
 	ctx context.Context,
-	exec ExecRunner,
+	exec containerexec.Runner,
 	spec PgRestoreSpec,
 ) (Result, error) {
 	started := time.Now().UTC()
 
 	conn := spec.Conn
+	var listPath string
+	if spec.HasFilteredList {
+		listPath = spec.getListPath()
+	}
 
 	args := pgrestore.BuildArgs(pgrestore.ArgsSpec{
-		Host:                conn.Host,
-		Port:                conn.Port,
-		User:                conn.User,
-		Database:            conn.Database,
-		ParallelJobs:        spec.ParallelJobs,
-		IsTimescaleDB:       spec.IsTimescaledb,
-		IsRestoreOwnership:  false,
-		IsRestorePrivileges: false,
-		IsVerbose:           false,
-		TocListPath:         "",
-		ArchivePath:         spec.ArchivePath,
+		Host:                  conn.Host,
+		Port:                  conn.Port,
+		User:                  conn.User,
+		Database:              conn.Database,
+		ParallelJobs:          spec.ParallelJobs,
+		IsTimescaleDB:         spec.IsTimescaledb,
+		IsRestoreOwnership:    false,
+		IsRestorePrivileges:   false,
+		IsVerbose:             false,
+		TocListPath:           listPath,
+		ShouldExcludeComments: spec.HasFilteredList,
+		ArchivePath:           spec.ArchivePath,
 	})
 	cmd := append([]string{"pg_restore"}, args...)
 

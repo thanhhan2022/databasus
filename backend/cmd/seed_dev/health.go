@@ -2,12 +2,50 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	apiclient "databasus-backend/internal/lib/apiclient"
 )
+
+const healthRecheckInterval = 2 * time.Second
+
+// waitForHealthyBackend rechecks an unhealthy backend until the wait ends: right after a start,
+// the backend can report a failure that its next background pass clears, such as an overdue
+// Databasus self-backup that the incidents job closes a minute later.
+func waitForHealthyBackend(ctx context.Context, client *apiClient, wait time.Duration, logger *slog.Logger) error {
+	deadline := time.Now().Add(wait)
+	isWaitLogged := false
+
+	for {
+		err := checkBackendHealth(ctx, client, logger)
+
+		var unhealthy *unhealthyBackendError
+		if !errors.As(err, &unhealthy) {
+			return err
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return err
+		}
+
+		if !isWaitLogged {
+			logger.InfoContext(ctx, "waiting for the backend to report itself healthy",
+				slog.String("reason", unhealthy.Reason), slog.Duration("wait", wait))
+			isWaitLogged = true
+		}
+
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(min(healthRecheckInterval, remaining)):
+		}
+	}
+}
 
 func checkBackendHealth(ctx context.Context, client *apiClient, logger *slog.Logger) error {
 	healthClient, err := apiclient.NewClientWithResponses(client.baseURL+"/api/v1",
@@ -34,7 +72,7 @@ func checkBackendHealth(ctx context.Context, client *apiClient, logger *slog.Log
 			}
 			return nil
 		}
-		return fmt.Errorf("backend at %s reports itself unhealthy: %s", client.baseURL, describeHealthFailure(report))
+		return &unhealthyBackendError{BaseURL: client.baseURL, Reason: describeHealthFailure(report)}
 	}
 
 	return fmt.Errorf("backend at %s reports itself unhealthy: %s", client.baseURL,
@@ -46,22 +84,18 @@ func hasOnlyStaleAgents(report *apiclient.HealthProblem) bool {
 		return false
 	}
 
-	checksByName := make(map[apiclient.HealthCheckName]apiclient.HealthCheck, len(report.Checks))
+	var agents *apiclient.HealthCheck
 	for _, check := range report.Checks {
-		checksByName[check.Name] = check
-	}
-	if len(report.Checks) != 4 || len(checksByName) != 4 {
-		return false
-	}
-	for _, name := range []apiclient.HealthCheckName{
-		apiclient.HealthCheckNameDISK, apiclient.HealthCheckNameINTERNALDATABASE, apiclient.HealthCheckNameCLIENTTOOLS,
-	} {
-		if checksByName[name].Outcome != apiclient.HealthCheckOutcomePASSED {
+		if check.Name == apiclient.HealthCheckNameVERIFICATIONAGENTS {
+			agents = &check
+		} else if check.Outcome != apiclient.HealthCheckOutcomePASSED {
 			return false
 		}
 	}
 
-	agents := checksByName[apiclient.HealthCheckNameVERIFICATIONAGENTS]
+	if agents == nil {
+		return false
+	}
 	if agents.Outcome != apiclient.HealthCheckOutcomeFAILED || agents.FailureCode == nil ||
 		*agents.FailureCode != apiclient.HealthCheckFailureCodeAGENTSSTALE ||
 		agents.StaleAgentCount == nil || *agents.StaleAgentCount <= 0 {

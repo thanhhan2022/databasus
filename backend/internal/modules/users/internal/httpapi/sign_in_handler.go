@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 
 	"databasus-backend/internal/modules/users/internal/signin"
 )
@@ -21,7 +22,14 @@ func (h *Handler) SignIn(ctx context.Context, request SignInRequestObject) (Sign
 		return nil, err
 	}
 
-	return SignIn200JSONResponse(body), nil
+	var headers SignIn200ResponseHeaders
+
+	if outcome.Session != nil {
+		sessionCookie := newSessionCookie(ctx, outcome.Session.Token)
+		headers.SetCookie = &sessionCookie
+	}
+
+	return SignIn200JSONResponse{Body: body, Headers: headers}, nil
 }
 
 func (h *Handler) GetSignInOptions(
@@ -33,30 +41,86 @@ func (h *Handler) GetSignInOptions(
 		return nil, err
 	}
 
-	return GetSignInOptions200JSONResponse{HasAnyUser: options.HasAnyUser}, nil
+	return GetSignInOptions200JSONResponse{
+		HasAnyUser:         options.HasAnyUser,
+		InstallationType:   options.InstallationType,
+		IsRegistrationOpen: options.IsRegistrationOpen,
+	}, nil
 }
 
 func toSignInOutcomeBody(outcome signin.SignInOutcome) (SignInOutcome, error) {
 	var body SignInOutcome
 
 	if outcome.PendingSignIn != nil {
-		err := body.FromSignInCodeRequired(SignInCodeRequired{
-			Outcome:         SignInCodeRequiredOutcomeCODEREQUIRED,
-			PendingSignInId: outcome.PendingSignIn.PendingSignInID,
-			Email:           outcome.PendingSignIn.Email,
-		})
-
-		return body, err
+		return toPendingSignInOutcomeBody(*outcome.PendingSignIn)
 	}
 
 	err := body.FromSignInCompleted(SignInCompleted{
 		Outcome: SignInCompletedOutcomeCOMPLETED,
 		UserId:  outcome.Session.UserID,
-		Email:   outcome.Session.Email,
-		Token:   outcome.Session.Token,
 	})
 
 	return body, err
+}
+
+func toPendingSignInOutcomeBody(pendingSignIn signin.PendingSignInView) (SignInOutcome, error) {
+	var body SignInOutcome
+
+	switch pendingSignIn.Kind {
+	case signin.PendingSignInKindEmailCode:
+		err := body.FromSignInCodeRequired(SignInCodeRequired{
+			Outcome:         SignInCodeRequiredOutcomeCODEREQUIRED,
+			PendingSignInId: pendingSignIn.PendingSignInID,
+			Email:           pendingSignIn.Email,
+		})
+
+		return body, err
+	case signin.PendingSignInKindAuthenticatorCode:
+		err := body.FromSignInAuthenticatorCodeRequired(SignInAuthenticatorCodeRequired{
+			Outcome:         SignInAuthenticatorCodeRequiredOutcomeAUTHENTICATORCODEREQUIRED,
+			PendingSignInId: pendingSignIn.PendingSignInID,
+		})
+
+		return body, err
+	case signin.PendingSignInKindAuthenticatorSetup:
+		if pendingSignIn.Setup == nil {
+			return body, errSetupMissing
+		}
+
+		err := body.FromSignInAuthenticatorSetupRequired(SignInAuthenticatorSetupRequired{
+			Outcome:         SignInAuthenticatorSetupRequiredOutcomeAUTHENTICATORSETUPREQUIRED,
+			PendingSignInId: pendingSignIn.PendingSignInID,
+			Secret:          pendingSignIn.Setup.Secret,
+			OtpauthUri:      pendingSignIn.Setup.Address,
+			ExpiresAt:       pendingSignIn.Setup.ExpiresAt,
+		})
+
+		return body, err
+	}
+
+	return body, fmt.Errorf("unknown pending sign-in kind %q", pendingSignIn.Kind)
+}
+
+func (h *Handler) ConfirmSignInAuthenticatorAppSetup(
+	ctx context.Context,
+	request ConfirmSignInAuthenticatorAppSetupRequestObject,
+) (ConfirmSignInAuthenticatorAppSetupResponseObject, error) {
+	setupSignIn, err := h.signIn.ConfirmSignInAuthenticatorAppSetup(
+		ctx, request.PendingSignInId, getSecret(request.Body.Code), request.Body.CloudflareTurnstileToken,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return ConfirmSignInAuthenticatorAppSetup200JSONResponse{
+		Body: AuthenticatorAppSetupSession{
+			UserId:        setupSignIn.Session.UserID,
+			RecoveryCodes: setupSignIn.RecoveryCodes,
+		},
+		Headers: ConfirmSignInAuthenticatorAppSetup200ResponseHeaders{
+			SetCookie: newSessionCookie(ctx, setupSignIn.Session.Token),
+		},
+	}, nil
 }
 
 func (h *Handler) VerifySignInCode(
@@ -70,7 +134,10 @@ func (h *Handler) VerifySignInCode(
 		return nil, err
 	}
 
-	return VerifySignInCode200JSONResponse{UserId: session.UserID, Email: session.Email, Token: session.Token}, nil
+	return VerifySignInCode200JSONResponse{
+		Body:    SignedInUser{UserId: session.UserID},
+		Headers: VerifySignInCode200ResponseHeaders{SetCookie: newSessionCookie(ctx, session.Token)},
+	}, nil
 }
 
 func (h *Handler) ResendSignInCode(
@@ -97,7 +164,10 @@ func (h *Handler) SignInWithGitHub(
 		return nil, err
 	}
 
-	return SignInWithGitHub200JSONResponse{UserId: session.UserID, Email: session.Email, Token: session.Token}, nil
+	return SignInWithGitHub200JSONResponse{
+		Body:    SignedInUser{UserId: session.UserID},
+		Headers: SignInWithGitHub200ResponseHeaders{SetCookie: newSessionCookie(ctx, session.Token)},
+	}, nil
 }
 
 func (h *Handler) SignInWithGoogle(
@@ -109,7 +179,10 @@ func (h *Handler) SignInWithGoogle(
 		return nil, err
 	}
 
-	return SignInWithGoogle200JSONResponse{UserId: session.UserID, Email: session.Email, Token: session.Token}, nil
+	return SignInWithGoogle200JSONResponse{
+		Body:    SignedInUser{UserId: session.UserID},
+		Headers: SignInWithGoogle200ResponseHeaders{SetCookie: newSessionCookie(ctx, session.Token)},
+	}, nil
 }
 
 func toOAuthSignInRequest(body OAuthSignInRequest) signin.OAuthSignInRequest {

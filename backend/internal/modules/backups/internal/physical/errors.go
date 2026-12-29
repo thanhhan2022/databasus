@@ -10,6 +10,11 @@ import (
 )
 
 var (
+	ErrStorageRemovalRestoreStreamRunning = &apierror.Problem{
+		Code:   apierror.CodeInUse,
+		Detail: "a restore set of the database is downloading, so no storage holding its copies can leave the list",
+		Errors: nil,
+	}
 	ErrDatabaseNotFound = &apierror.Problem{
 		Code:   apierror.CodeNotFound,
 		Detail: "the database does not exist",
@@ -92,3 +97,7 @@ func toRestoreProblem(err error) error {
 		return err
 	}
 }
+
+// ErrRestoreSetGone means the catalog holds no restore set for a verification, because the backups
+// or the WAL it restores were deleted.
+var ErrRestoreSetGone = errors.New("the restore set of the verification is gone")

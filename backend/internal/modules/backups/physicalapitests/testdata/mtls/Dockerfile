@@ -1,4 +1,4 @@
-FROM docker.io/library/postgres:17@sha256:a63c1ea3f6a3a5a1621f97d2aba3b30faecfab4224c1b0000cc85ced57bb1939
+FROM docker.io/library/postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
 COPY server.key /etc/ssl-test/server.key
 COPY server.crt /etc/ssl-test/server.crt
 COPY ca.crt /etc/ssl-test/ca.crt
@@ -18,4 +18,5 @@ CMD ["postgres", \
      "-c", "summarize_wal=on", \
      "-c", "max_wal_senders=10", \
      "-c", "max_replication_slots=10", \
-     "-c", "wal_keep_size=512MB"]
+     "-c", "wal_keep_size=512MB", \
+     "-c", "max_slot_wal_keep_size=10GB"]

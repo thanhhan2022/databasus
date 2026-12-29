@@ -3,10 +3,11 @@ import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 
-import type { User } from '@/entities/users';
+import { DesktopContext, type User } from '@/entities/users';
 import type { Workspace } from '@/entities/workspaces';
 import { WorkspaceSettingsComponent } from '@/pages/workspace-settings/ui/WorkspaceSettingsComponent';
 import { activateSession } from '@/shared/auth';
+import { DICTIONARIES } from '@/shared/i18n';
 import { finishApiResponse } from '@/shared/lib/test/finishApiResponse';
 import { finishCancelledApiResponse } from '@/shared/lib/test/finishCancelledApiResponse';
 import { buildProblem, mockApi, setUpMockApi } from '@/shared/lib/test/mockApi';
@@ -25,15 +26,37 @@ const user: User = {
   email: 'owner@example.com',
   role: 'MEMBER',
   status: 'ACTIVE',
+  isRootAdmin: false,
   createdAt: '2026-10-01T10:00:00Z',
+  authenticatorAppConnectedAt: null,
+  unusedRecoveryCodeCount: null,
 };
 const mockChildren = () =>
   server.use(
     mockApi.get('/workspace-members', 200, { items: [] }),
+    mockApi.get('/workspace-invitations', 200, { items: [] }),
     mockApi.get('/audit-events', 200, { items: [] }),
   );
 
 describe('WorkspaceSettingsComponent', () => {
+  it('keeps owner controls and audit logs without members on Desktop', async () => {
+    server.use(
+      mockApi.get('/workspaces/{workspaceId}', 200, workspace),
+      mockApi.get('/audit-events', 200, { items: [] }),
+    );
+
+    renderScreen(
+      <DesktopContext value>
+        <WorkspaceSettingsComponent selectedWorkspace={workspace} user={user} />
+      </DesktopContext>,
+    );
+
+    expect(await screen.findByDisplayValue(workspace.name)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Delete workspace' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Audit Logs' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Users' })).toBeNull();
+  });
+
   it.each(['Cancel', 'Escape', 'Close'])(
     'sends no deletion when %s dismisses confirmation during the prerequisite read',
     async (dismissal) => {
@@ -289,7 +312,7 @@ describe('WorkspaceSettingsComponent', () => {
         .disabled,
     ).toBe(true);
     expect(screen.queryByRole('button', { name: /Delete workspace/i })).toBeNull();
-    expect(screen.queryByRole('button', { name: /Add member/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Add' })).toBeNull();
   });
 
   it('deletes only once when confirmation repeats while the prerequisite database read is pending', async () => {
@@ -448,7 +471,7 @@ describe('WorkspaceSettingsComponent', () => {
   )(
     'suppresses obsolete $operation responses after $lifetime with failure=$hasFailed',
     async ({ operation, lifetime, hasFailed }) => {
-      activateSession({ token: `initial-${lifetime}-${hasFailed}`, userId: user.id });
+      activateSession({ userId: user.id });
       const pending =
         operation === 'read'
           ? mockApi.pending('get', '/workspaces/{workspaceId}')
@@ -502,7 +525,7 @@ describe('WorkspaceSettingsComponent', () => {
       );
 
       if (lifetime === 'session') {
-        act(() => activateSession({ token: 'replacement-token', userId: 'replacement-user' }));
+        act(() => activateSession({ userId: 'replacement-user' }));
       } else view.unmount();
 
       const finishResponse = operation === 'read' ? finishCancelledApiResponse : finishApiResponse;
@@ -575,4 +598,41 @@ describe('WorkspaceSettingsComponent', () => {
       expect(onRenamed).not.toHaveBeenCalled();
     },
   );
+  it('explains that the workspace holds every Databasus backup destination and offers the section', async () => {
+    server.use(
+      mockApi.get('/workspaces/{workspaceId}', 200, workspace),
+      mockApi.get('/databases', 200, { items: [] }),
+      mockApi.delete(
+        '/workspaces/{workspaceId}',
+        409,
+        buildProblem('databasus_backup_in_use', 409),
+      ),
+    );
+    mockChildren();
+    const onDeleted = vi.fn();
+    const onOpenDatabasusBackups = vi.fn();
+    const view = renderScreen(
+      <WorkspaceSettingsComponent
+        selectedWorkspace={workspace}
+        user={user}
+        onDeleted={onDeleted}
+        onOpenDatabasusBackups={onOpenDatabasusBackups}
+      />,
+    );
+    await screen.findByDisplayValue(workspace.name);
+
+    await view.user.click(screen.getByRole('button', { name: 'Delete workspace' }));
+    await view.user.click(
+      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete Workspace' }),
+    );
+
+    expect(
+      await screen.findByText(DICTIONARIES.en.workspaces.settings.databasusBackupInUse),
+    ).toBeTruthy();
+    await view.user.click(
+      screen.getByRole('button', { name: DICTIONARIES.en.storages.config.openDatabasusBackups }),
+    );
+    expect(onOpenDatabasusBackups).toHaveBeenCalledOnce();
+    expect(onDeleted).not.toHaveBeenCalled();
+  });
 });

@@ -5,6 +5,9 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { USER_ROLE_LABEL_KEYS, type User, userApi } from '@/entities/users';
+import { ApiTokensSection } from '@/pages/profile/ui/ApiTokensSection';
+import { AuthenticatorAppSection } from '@/pages/profile/ui/AuthenticatorAppSection';
+import { DevicesSection } from '@/pages/profile/ui/DevicesSection';
 import { useSessionMutation } from '@/shared/api';
 import { useSessionQuery } from '@/shared/api';
 import { invalidateSession, useSessionGuard } from '@/shared/auth';
@@ -13,12 +16,20 @@ import { useFeedback } from '@/shared/lib/feedback';
 import { LoadFailure } from '@/shared/ui';
 
 interface Props {
+  isAuthenticatorAppRequired?: boolean;
+  isAuthenticatorAppSetupRequested?: boolean;
   onUserChanged?: (user: User) => void;
+  onAuthenticatorAppSetupOpened?: () => void;
 }
 
 const MIN_PASSWORD_LENGTH = 8;
 
-export function ProfilePage({ onUserChanged }: Props) {
+export function ProfilePage({
+  isAuthenticatorAppRequired = false,
+  isAuthenticatorAppSetupRequested = false,
+  onUserChanged,
+  onAuthenticatorAppSetupOpened,
+}: Props) {
   const changePasswordMutation = useSessionMutation({
     mutationFn: (parameters: Parameters<typeof userApi.changePassword>) =>
       userApi.changePassword(...parameters),
@@ -156,9 +167,6 @@ export function ProfilePage({ onUserChanged }: Props) {
     }
   };
 
-  const handleLogout = () => {
-    invalidateSession();
-  };
   const controlId = useId();
   const { t, i18n } = useTranslation();
   const notify = useFeedback();
@@ -194,7 +202,7 @@ export function ProfilePage({ onUserChanged }: Props) {
           <div className="mt-5">
             {user ? (
               <>
-                <div className="mb-4">
+                <div className="mb-10">
                   <h3 className="mb-4 text-lg font-semibold">{t('users.profile.information')}</h3>
                   <div className="max-w-xs">
                     <div className="text-xs font-semibold">{t('users.profile.userId')}</div>
@@ -253,7 +261,7 @@ export function ProfilePage({ onUserChanged }: Props) {
 
                     <div className="mt-2 mb-1 text-xs font-semibold">{t('users.profile.role')}</div>
                     <div className="mb-4">
-                      <span className="inline-flex items-center rounded-full bg-surface px-2.5 py-0.5 text-xs font-medium text-accent">
+                      <span className="text-xs font-medium text-accent">
                         {t(USER_ROLE_LABEL_KEYS[user.role])}
                       </span>
                     </div>
@@ -274,16 +282,20 @@ export function ProfilePage({ onUserChanged }: Props) {
                   </div>
                 </div>
 
-                <div className="mb-6">
-                  <Button
-                    className="!h-auto min-h-8 max-w-full !whitespace-normal"
-                    variant="outline"
-                    onClick={handleLogout}
-                    color="danger"
-                  >
-                    {t('users.profile.logout')}
-                  </Button>
-                </div>
+                <ApiTokensSection />
+
+                <AuthenticatorAppSection
+                  user={user}
+                  isAuthenticatorAppRequired={isAuthenticatorAppRequired}
+                  isSetupRequested={isAuthenticatorAppSetupRequested}
+                  onSetupOpened={onAuthenticatorAppSetupOpened}
+                  onUserChanged={(changedUser) => {
+                    setUser(changedUser);
+                    onUserChanged?.(changedUser);
+                  }}
+                />
+
+                <DevicesSection />
 
                 <div className="max-w-xs">
                   <h3 className="mb-4 text-lg font-semibold">

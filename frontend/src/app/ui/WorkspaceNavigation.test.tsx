@@ -2,7 +2,7 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse, http } from 'msw';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { renderApp } from '@/app/ui/renderApp';
 import { backupConfigApi } from '@/entities/backup-configs';
@@ -12,6 +12,7 @@ import {
   DatabaseType,
   type Database,
 } from '@/entities/databases';
+import { buildStatus } from '@/entities/instance-backups';
 import { notifierApi } from '@/entities/notifiers';
 import { storageApi } from '@/entities/storages';
 import {
@@ -22,6 +23,7 @@ import {
 } from '@/entities/workspaces';
 import { API_BASE_PATH } from '@/shared/api';
 import { activateSession } from '@/shared/auth';
+import { BrowserClipboard } from '@/shared/lib/BrowserClipboard';
 import { finishApiResponse } from '@/shared/lib/test/finishApiResponse';
 import { finishCancelledApiResponse } from '@/shared/lib/test/finishCancelledApiResponse';
 import { buildProblem, mockApi, setUpMockApi } from '@/shared/lib/test/mockApi';
@@ -54,7 +56,7 @@ const openApplication = (
   rememberedWorkspaceId?: string,
   databases: Database[] = [],
 ) => {
-  activateSession({ token: 'workspace-session', userId: 'owner-id' });
+  activateSession({ userId: 'owner-id' });
 
   if (rememberedWorkspaceId) localStorage.setItem('selected_workspace_id', rememberedWorkspaceId);
 
@@ -70,14 +72,19 @@ const openApplication = (
       email: 'owner@example.com',
       role: 'ADMIN',
       status: 'ACTIVE',
+      isRootAdmin: false,
       createdAt: firstWorkspace.createdAt,
+      authenticatorAppConnectedAt: null,
+      unusedRecoveryCodeCount: null,
     }),
     mockApi.get('/instance-settings', 200, {
       isAllowExternalRegistrations: false,
       isAllowMemberInvitations: false,
       isMemberAllowedToCreateWorkspaces: false,
       isEmailConfigured: true,
-      isTwoFactorAuthRequired: false,
+      installationType: 'server-x64-docker',
+      isPublicUrlConfigured: false,
+      twoFactorRequirement: 'OFF',
     }),
     mockApi.get('/workspaces', 200, { items: workspaces }),
     http.get(`*${API_BASE_PATH}/workspaces/:workspaceId`, ({ params }) =>
@@ -99,6 +106,7 @@ const openApplication = (
     mockApi.get('/storages/{storageId}/backup-usage', 200, { totalUsageMb: 0 }),
     mockApi.get('/backup-configs', 200, { items: [] }),
     mockApi.get('/workspace-members', 200, { items: [] }),
+    mockApi.get('/workspace-invitations', 200, { items: [] }),
     mockApi.get('/audit-events', 200, { items: [] }),
     http.get('https://api.github.com/repos/databasus/databasus', () =>
       HttpResponse.json({ stargazers_count: 1 }),
@@ -359,7 +367,7 @@ describe('Application database workspace access', () => {
 
       server.use(mockApi.get('/workspaces', 200, { items: [secondWorkspace] }));
 
-      act(() => activateSession({ token: 'replacement-session', userId: 'owner-id' }));
+      act(() => activateSession({ userId: 'owner-id' }));
       await waitFor(() =>
         expect(getWorkspaceSelection().getByText(secondWorkspace.name)).toBeTruthy(),
       );
@@ -904,7 +912,6 @@ describe('Application workspace switch', () => {
     email,
     name: email.split('@')[0],
     role: 'WORKSPACE_MEMBER',
-    isInvited: false,
     createdAt: firstWorkspace.createdAt,
   });
   const listScreens = [
@@ -1176,4 +1183,297 @@ describe('Application workspace switch', () => {
       ).toBeNull();
     },
   );
+});
+
+const inlineStorage = {
+  id: 'inline-storage',
+  workspaceId: thirdWorkspace.id,
+  name: 'Databasus archive',
+  settings: { type: 'LOCAL' as const },
+};
+const openApplicationAsRootAdmin = (
+  path: string,
+  workspaces: Workspace[],
+  rememberedWorkspaceId?: string,
+) => {
+  window.history.replaceState(null, '', path);
+  openApplication(workspaces, rememberedWorkspaceId);
+  server.use(
+    mockApi.get('/users/{userId}', 200, {
+      id: 'owner-id',
+      name: 'Owner',
+      email: 'owner@example.com',
+      role: 'ADMIN',
+      status: 'ACTIVE',
+      isRootAdmin: true,
+      createdAt: firstWorkspace.createdAt,
+      authenticatorAppConnectedAt: null,
+      unusedRecoveryCodeCount: null,
+    }),
+    mockApi.get('/verification-agents', 200, { items: [] }),
+    mockApi.get('/instance-backup-settings', 200, {
+      schedule: { type: 'HOURLY' },
+      retentionDays: 30,
+      shouldBackUpEveryStorage: false,
+      selectedStorageIds: [],
+      excludedStorageIds: [],
+    }),
+    mockApi.get('/instance-backup-statuses', 200, {
+      health: 'NOT_CONFIGURED',
+      destinations: [],
+      incident: null,
+      isEmailConfigured: true,
+      isRootEmailUsable: true,
+      pendingOnboardingSteps: [],
+      isConfirmationCodeRequired: false,
+      reminder: { isEligible: false },
+      recovery: null,
+    }),
+    mockApi.get('/instance-backup-destinations', 200, { items: [] }),
+    mockApi.get('/instance-backups', 200, { items: [] }),
+    mockApi.post('/workspaces', 201, thirdWorkspace),
+    mockApi.post('/storage-tests', 200, { isConnected: true }),
+    mockApi.post('/storages', 201, inlineStorage),
+  );
+
+  return userEvent.setup();
+};
+
+describe('Inline workspace creation in Databasus backup settings', () => {
+  const startSetup = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.click(await screen.findByRole('button', { name: 'Set up backups' }));
+  };
+  const editRetention = async (user: ReturnType<typeof userEvent.setup>) => {
+    const retention = await screen.findByRole('textbox', { name: 'Keep copies, days' });
+    await user.clear(retention);
+    await user.type(retention, '45');
+  };
+  const createWorkspaceAndStorage = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.click(await screen.findByRole('combobox', { name: 'Destination storages' }));
+    await user.click(await screen.findByRole('button', { name: 'Create a storage' }));
+    const dialog = within(
+      await screen.findByRole('dialog', { name: 'Create a destination storage' }),
+    );
+    await user.click(dialog.getByRole('radio', { name: 'Create a new workspace' }));
+    await user.clear(dialog.getByRole('textbox', { name: 'Workspace name' }));
+    await user.type(dialog.getByRole('textbox', { name: 'Workspace name' }), thirdWorkspace.name);
+    await user.click(dialog.getByRole('button', { name: 'Create workspace' }));
+    await user.type(await dialog.findByRole('textbox', { name: 'Name' }), inlineStorage.name);
+    await user.click(dialog.getByRole('button', { name: 'Test connection' }));
+    await user.click(await dialog.findByRole('button', { name: 'Save' }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Create a destination storage' })).toBeNull(),
+    );
+  };
+  const getRetentionValue = () =>
+    (screen.getByRole('textbox', { name: 'Keep copies, days' }) as HTMLInputElement).value;
+
+  it('keeps the settings address, the selected workspace and the draft after creating a workspace and storage', async () => {
+    const user = openApplicationAsRootAdmin(
+      '/databasus-settings',
+      [firstWorkspace, secondWorkspace],
+      secondWorkspace.id,
+    );
+
+    await startSetup(user);
+    await editRetention(user);
+    await createWorkspaceAndStorage(user);
+
+    expect(screen.getByText(inlineStorage.name)).toBeTruthy();
+    expect(getRetentionValue()).toBe('45');
+    expect(window.location.pathname).toBe('/databasus-settings');
+    expect(localStorage.getItem('selected_workspace_id')).toBe(secondWorkspace.id);
+    expect(getWorkspaceSelection().getByText(secondWorkspace.name)).toBeTruthy();
+  });
+
+  it('keeps no workspace selected and the draft after creating a workspace and storage without workspaces', async () => {
+    const user = openApplicationAsRootAdmin('/databasus-settings', []);
+
+    await startSetup(user);
+    await editRetention(user);
+    await createWorkspaceAndStorage(user);
+
+    expect(screen.getByText(inlineStorage.name)).toBeTruthy();
+    expect(getRetentionValue()).toBe('45');
+    expect(window.location.pathname).toBe('/databasus-settings');
+    expect(localStorage.getItem('selected_workspace_id')).toBeNull();
+    expect(getWorkspaceSelection().queryByText(thirdWorkspace.name)).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Storages' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Settings' })).toBeNull();
+  });
+});
+
+describe('Databasus backup destination deletion refusal', () => {
+  it('opens the Databasus backups section when root admin follows the refusal action', async () => {
+    const user = openApplicationAsRootAdmin(
+      `/workspaces/${firstWorkspace.id}/storages`,
+      [firstWorkspace],
+      firstWorkspace.id,
+    );
+    const destination = { ...inlineStorage, workspaceId: firstWorkspace.id };
+    server.use(
+      mockApi.get('/storages', 200, { items: [destination] }),
+      mockApi.get('/storages/{storageId}', 200, destination),
+      mockApi.delete('/storages/{storageId}', 409, buildProblem('databasus_backup_in_use', 409)),
+    );
+    const scrollIntoView = vi
+      .spyOn(HTMLElement.prototype, 'scrollIntoView')
+      .mockImplementation(() => {});
+
+    await user.click(await screen.findByText(destination.name));
+    await user.click(await screen.findByRole('button', { name: 'Remove' }));
+    await user.click(
+      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Remove' }),
+    );
+    await user.click(await screen.findByRole('button', { name: 'Open Databasus backups' }));
+
+    const backupsHeading = await screen.findByRole('heading', { name: 'Databasus backups' });
+    await waitFor(() => expect(document.activeElement).toBe(backupsHeading));
+    expect(window.location.pathname).toBe('/databasus-settings');
+    expect(scrollIntoView).toHaveBeenCalled();
+  });
+});
+
+describe('Master key onboarding before the application', () => {
+  it('opens the existing storage after completing the only pending choice', async () => {
+    const user = openApplicationAsRootAdmin(
+      `/workspaces/${firstWorkspace.id}/storages`,
+      [firstWorkspace],
+      firstWorkspace.id,
+    );
+    const storage = { ...inlineStorage, workspaceId: firstWorkspace.id };
+    server.use(
+      mockApi.get('/storages', 200, { items: [storage] }),
+      mockApi.get('/storages/{storageId}', 200, storage),
+      mockApi.get(
+        '/instance-backup-statuses',
+        200,
+        buildStatus({ pendingOnboardingSteps: ['SETUP_CHOICE'] }),
+      ),
+      http.put(`*${API_BASE_PATH}/onboarding-steps/SETUP_CHOICE`, () => {
+        server.use(mockApi.get('/instance-backup-statuses', 200, buildStatus()));
+        return HttpResponse.json({ isCompleted: true });
+      }),
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Open Databasus' }));
+
+    expect((await screen.findAllByText(storage.name)).length).toBeGreaterThan(0);
+    expect(
+      server.getRequests().some((request) => request.url.endsWith('/master-key-exports')),
+    ).toBe(false);
+  });
+
+  it('opens the application without setup or backup status for another admin', async () => {
+    window.history.replaceState(null, '', '/');
+    const statusRead = vi.fn();
+    server.use(
+      http.get(`*${API_BASE_PATH}/instance-backup-statuses`, () => {
+        statusRead();
+        return HttpResponse.error();
+      }),
+    );
+
+    openApplication([firstWorkspace]);
+    await screen.findByRole('button', { name: 'Add database' });
+
+    expect(screen.queryByText('How would you like to start?')).toBeNull();
+    expect(statusRead).not.toHaveBeenCalled();
+  });
+
+  it('shows the onboarding instead of the application until root admin completes every pending step', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const user = openApplicationAsRootAdmin('/databasus-settings', [firstWorkspace]);
+    const pendingStatus = {
+      health: 'NOT_CONFIGURED' as const,
+      destinations: [],
+      incident: null,
+      isEmailConfigured: true,
+      installationType: 'server-x64-docker',
+      isPublicUrlConfigured: false,
+      isRootEmailUsable: true,
+      pendingOnboardingSteps: [
+        'LANGUAGE' as const,
+        'SETUP_CHOICE' as const,
+        'MASTER_KEY' as const,
+        'SERVER_LOSS' as const,
+        'CLOUD_LOSS' as const,
+      ],
+      isConfirmationCodeRequired: false,
+      reminder: { isEligible: false },
+      recovery: null,
+    };
+    const completedSteps: string[] = [];
+    server.use(
+      mockApi.get('/instance-backup-statuses', 200, pendingStatus),
+      mockApi.post('/master-key-exports', 201, {
+        token: 'key-token',
+        fileName: 'databasus-master-key.txt',
+        expiresAt: '2999-01-01T00:00:00Z',
+      }),
+      http.get(`*${API_BASE_PATH}/master-key-downloads`, () =>
+        HttpResponse.text('k3Jd-installed-master-key-9fQa'),
+      ),
+      http.put(`*${API_BASE_PATH}/onboarding-steps/:onboardingStep`, ({ params }) => {
+        completedSteps.push(String(params.onboardingStep));
+        server.use(
+          mockApi.get('/instance-backup-statuses', 200, {
+            ...pendingStatus,
+            pendingOnboardingSteps: pendingStatus.pendingOnboardingSteps.slice(
+              completedSteps.length,
+            ),
+          }),
+        );
+        return HttpResponse.json({ isCompleted: true });
+      }),
+    );
+    vi.spyOn(BrowserClipboard, 'copyToClipboard').mockResolvedValue();
+
+    expect(
+      await screen.findByRole('heading', { name: 'Choose the interface language', level: 1 }),
+    ).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+
+    await user.click(await screen.findByRole('button', { name: 'Continue Databasus setup' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Save the master key', level: 1 }),
+    ).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Databasus backups' })).toBeNull();
+
+    await user.click(await screen.findByRole('button', { name: 'Copy' }));
+    act(() => vi.advanceTimersByTime(15_000));
+    await user.click(screen.getByRole('button', { name: "I've saved it in a safe place" }));
+
+    expect(
+      await screen.findByRole('heading', {
+        name: 'Databasus backs itself up, so you can restore it on another server',
+        level: 1,
+      }),
+    ).toBeTruthy();
+    act(() => vi.advanceTimersByTime(30_000));
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+
+    expect(
+      await screen.findByRole('heading', {
+        name: "You can back up to 2 or more storages at once, so you don't depend on one cloud or region",
+        level: 1,
+      }),
+    ).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Databasus backups' })).toBeNull();
+    act(() => vi.advanceTimersByTime(30_000));
+    await user.click(screen.getByRole('button', { name: 'Open Databasus' }));
+
+    expect(await screen.findByRole('heading', { name: 'Databasus backups' })).toBeTruthy();
+    expect(completedSteps).toEqual([
+      'LANGUAGE',
+      'SETUP_CHOICE',
+      'MASTER_KEY',
+      'SERVER_LOSS',
+      'CLOUD_LOSS',
+    ]);
+  });
 });

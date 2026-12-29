@@ -11,6 +11,7 @@ import (
 
 	apiclient "databasus-backend/internal/lib/apiclient"
 	containers "databasus-backend/internal/lib/testcontainers"
+	"databasus-backend/internal/lib/testplatform"
 )
 
 // addressedEngineCase builds the settings of one engine at an address, with or without the password.
@@ -167,6 +168,7 @@ func TestChangeResourceAddress(t *testing.T) {
 
 	for _, engineCase := range listAddressedEngineCases() {
 		t.Run("refuses a moved host and port of "+engineCase.name+" without the password", func(t *testing.T) {
+			testplatform.Require(t, "internal/modules/databases")
 			t.Parallel()
 
 			server := engineCase.startServer(t)
@@ -192,6 +194,9 @@ func TestChangeResourceAddress(t *testing.T) {
 		t.Parallel()
 
 		server := containers.StartPostgres(t, "postgres:16")
+		if server.Host != "localhost" && server.Host != "127.0.0.1" {
+			server = containers.StartLoopbackForwarder(t, server)
+		}
 		tm := newTeam(t)
 		recorder := startConnectionRecorder(t)
 		storedLogical := newLogicalSettings(server)

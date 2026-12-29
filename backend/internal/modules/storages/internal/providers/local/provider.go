@@ -6,37 +6,36 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log/slog"
 	"os"
 	"path/filepath"
-	"syscall"
-
-	"github.com/google/uuid"
 
 	"databasus-backend/internal/modules/storages/internal/providers"
 )
 
 const (
-	// Chunk size for local storage writes - 8MB per buffer with double-buffering
-	// allows overlapped I/O while keeping total memory under 32MB.
-	// Two 8MB buffers = 16MB for local storage, plus 8MB for pg_dump buffer = ~25MB total.
 	localChunkSize = 8 * 1024 * 1024
 
 	directoryPermissions = 0o755
 )
 
 type Deps struct {
-	Repositories Repositories
-	Folders      providers.LocalFolders
+	WrapDestination func(*os.File) Destination
+	Repositories    Repositories
+	Folders         providers.LocalFolders
 }
 
 type Provider struct {
-	repository *settingsRepository
-	folders    providers.LocalFolders
+	wrapDestination func(*os.File) Destination
+	repository      *settingsRepository
+	folders         providers.LocalFolders
 }
 
 func New(deps Deps) *Provider {
-	return &Provider{repository: deps.Repositories.settings, folders: deps.Folders}
+	return &Provider{
+		wrapDestination: deps.WrapDestination,
+		repository:      deps.Repositories.settings,
+		folders:         deps.Folders,
+	}
 }
 
 func (p *Provider) GetType() providers.Type {
@@ -48,123 +47,83 @@ func (p *Provider) GetRepository() providers.SettingsRepository {
 }
 
 func (p *Provider) Validate(settings providers.Settings) error {
-	_, err := providers.CastSettings[Settings](settings)
-
-	return err
-}
-
-func (p *Provider) MergeStoredSettings(merge providers.SettingsMerge) (providers.Settings, error) {
-	return providers.CastSettings[Settings](merge.Incoming)
-}
-
-func (p *Provider) SaveFile(ctx context.Context, file providers.FileAccess, content io.Reader) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-
-	logger := file.Logger
-	fileName := file.FileName
-
-	logger.InfoContext(ctx, "starting to save file to local storage", slog.Any("file_name", fileName))
-
-	tempFilePath := filepath.Join(p.folders.TempFolder, fileName)
-
-	err := os.MkdirAll(filepath.Dir(tempFilePath), directoryPermissions)
+	localSettings, err := providers.CastSettings[Settings](settings)
 	if err != nil {
-		return fmt.Errorf("failed to ensure directories: %w", err)
+		return err
 	}
 
-	logger.DebugContext(ctx, "creating temp file", slog.Any("file_name", fileName), slog.Any("temp_path", tempFilePath))
-
-	tempFile, err := os.Create(tempFilePath)
-	if err != nil {
-		logger.ErrorContext(
-			ctx,
-			"failed to create temp file",
-			slog.Any("file_name", fileName),
-			slog.Any("temp_path", tempFilePath),
-			slog.Any("error", err),
-		)
-
-		return fmt.Errorf("failed to create temp file: %w", err)
+	if refusal, isRefused := getSubPathRefusal(localSettings.SubPath, p.folders); isRefused {
+		return providers.NewInvalidSettingError("subPath", refusal)
 	}
-
-	defer func() {
-		_ = tempFile.Close()
-	}()
-
-	logger.DebugContext(ctx, "copying file data to temp file", slog.Any("file_name", fileName))
-
-	_, err = copyWithContext(ctx, tempFile, content)
-	if err != nil {
-		logger.ErrorContext(
-			ctx,
-			"failed to write to temp file",
-			slog.Any("file_name", fileName),
-			slog.Any("error", err),
-		)
-
-		return fmt.Errorf("failed to write to temp file: %w", err)
-	}
-
-	if err = tempFile.Sync(); err != nil {
-		logger.ErrorContext(ctx, "failed to sync temp file", slog.Any("file_name", fileName), slog.Any("error", err))
-
-		return fmt.Errorf("failed to sync temp file: %w", err)
-	}
-
-	// Close the temp file explicitly before moving it (required on Windows)
-	if err = tempFile.Close(); err != nil {
-		logger.ErrorContext(ctx, "failed to close temp file", slog.Any("file_name", fileName), slog.Any("error", err))
-
-		return fmt.Errorf("failed to close temp file: %w", err)
-	}
-
-	finalPath := filepath.Join(p.folders.DataFolder, fileName)
-	logger.DebugContext(
-		ctx,
-		"moving file from temp to final location",
-		slog.Any("file_name", fileName),
-		slog.Any("final_path", finalPath),
-	)
-
-	if err = os.MkdirAll(filepath.Dir(finalPath), directoryPermissions); err != nil {
-		return fmt.Errorf("failed to ensure final directory: %w", err)
-	}
-
-	if err = moveFile(tempFilePath, finalPath); err != nil {
-		logger.ErrorContext(
-			ctx,
-			"failed to move file from temp to backups",
-			slog.Any("file_name", fileName),
-			slog.Any("temp_path", tempFilePath),
-			slog.Any("final_path", finalPath),
-			slog.Any("error", err),
-		)
-
-		return fmt.Errorf("failed to move file from temp to backups: %w", err)
-	}
-
-	logger.InfoContext(
-		ctx,
-		"successfully saved file to local storage",
-		slog.Any("file_name", fileName),
-		slog.Any("final_path", finalPath),
-	)
 
 	return nil
 }
 
-func (p *Provider) OpenFile(_ context.Context, file providers.FileAccess) (io.ReadCloser, error) {
-	filePath := filepath.Join(p.folders.DataFolder, file.FileName)
-
-	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		return nil, fmt.Errorf("file not found: %s", file.FileName)
+func (p *Provider) MergeStoredSettings(merge providers.SettingsMerge) (providers.Settings, error) {
+	incomingSettings, err := providers.CastSettings[Settings](merge.Incoming)
+	if err != nil {
+		return nil, err
 	}
 
-	openedFile, err := os.Open(filePath)
+	storedSettings, err := providers.CastSettings[Settings](merge.Stored)
+	if err != nil {
+		return nil, err
+	}
+
+	if incomingSettings.SubPath != storedSettings.SubPath {
+		return nil, providers.NewFixedSettingError("subPath")
+	}
+
+	return incomingSettings, nil
+}
+
+func (p *Provider) SaveFile(ctx context.Context, file providers.FileAccess, content io.Reader) error {
+	return p.SaveNewFile(ctx, file, providers.NewFile{Content: content})
+}
+
+type Destination interface {
+	io.WriteCloser
+	Sync() error
+}
+
+func (p *Provider) SaveNewFile(ctx context.Context, file providers.FileAccess, source providers.NewFile) error {
+	folder, err := newStorageFolder(p.folders, file.Settings)
+	if err != nil {
+		return err
+	}
+	return p.write(ctx, folder, writeRequest{name: file.FileName, source: source})
+}
+
+type writeRequest struct {
+	name    string
+	source  providers.NewFile
+	isProbe bool
+}
+
+func (p *Provider) OpenFile(_ context.Context, file providers.FileAccess) (io.ReadCloser, error) {
+	folder, err := newStorageFolder(p.folders, file.Settings)
+	if err != nil {
+		return nil, err
+	}
+
+	storageRoot, err := folder.openExisting()
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%w: %s", providers.ErrFileNotFound, file.FileName)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() {
+		_ = storageRoot.Close()
+	}()
+
+	openedFile, err := storageRoot.Open(file.FileName)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%w: %s", providers.ErrFileNotFound, file.FileName)
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("failed to open file: %w", err)
 	}
@@ -172,89 +131,100 @@ func (p *Provider) OpenFile(_ context.Context, file providers.FileAccess) (io.Re
 	return openedFile, nil
 }
 
-func (p *Provider) DeleteFile(ctx context.Context, file providers.FileAccess) error {
-	// An interrupted write leaves the staging copy behind, and a cross-filesystem
-	// publication can leave a partial file at the final path.
-	paths := []string{
-		filepath.Join(p.folders.DataFolder, file.FileName),
-		filepath.Join(p.folders.TempFolder, file.FileName),
-	}
-
-	for _, path := range paths {
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("failed to delete file: %w", err)
-		}
-	}
-
-	file.Logger.DebugContext(ctx, "deleted file from local storage", slog.Any("file_name", file.FileName))
-
-	return nil
-}
-
-// TestConnection gives each test its own file, so two tests running at once never remove each
-// other's.
-func (p *Provider) TestConnection(_ context.Context, _ providers.Location) error {
-	testFile := filepath.Join(p.folders.TempFolder, "test_connection_"+uuid.NewString())
-
-	createdFile, err := os.Create(testFile)
+func (p *Provider) DeleteFile(_ context.Context, file providers.FileAccess) error {
+	folder, err := newStorageFolder(p.folders, file.Settings)
 	if err != nil {
-		return fmt.Errorf("failed to create test file: %w", err)
+		return err
+	}
+	return removePublishedFile(folder, file.FileName)
+}
+
+func (p *Provider) TestConnection(ctx context.Context, location providers.Location) error {
+	folder, err := newStorageFolder(p.folders, location.Settings)
+	if err != nil {
+		return err
+	}
+	return p.probeFolder(ctx, folder)
+}
+
+func (p *Provider) write(ctx context.Context, folder storageFolder, request writeRequest) (writeErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	root, err := folder.openOrCreate()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	if err = root.MkdirAll(filepath.Dir(request.name), directoryPermissions); err != nil {
+		return fmt.Errorf("create destination directory: %w", err)
+	}
+	file, err := root.OpenFile(request.name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("create destination: %w", err)
 	}
 
-	if err = createdFile.Close(); err != nil {
-		return fmt.Errorf("failed to close test file: %w", err)
+	var target Destination = file
+	shouldRemove := request.isProbe || request.source.Register != nil
+	defer func() {
+		if closeErr := target.Close(); closeErr != nil {
+			writeErr = errors.Join(writeErr, fmt.Errorf("close destination: %w", closeErr))
+		}
+		if shouldRemove {
+			if removeErr := removeFile(root, request.name); removeErr != nil {
+				if request.isProbe {
+					removeErr = fmt.Errorf("%w: %w", ErrProbeDeleteFailed, removeErr)
+				}
+				writeErr = errors.Join(writeErr, removeErr)
+			}
+		}
+		if writeErr == nil {
+			writeErr = ctx.Err()
+		}
+	}()
+
+	if p.wrapDestination != nil {
+		target = p.wrapDestination(file)
+	}
+	if request.source.Register != nil {
+		if err = request.source.Register(); err != nil {
+			return err
+		}
+		shouldRemove = false
 	}
 
-	if err = os.Remove(testFile); err != nil {
-		return fmt.Errorf("failed to remove test file: %w", err)
+	if _, err = copyWithContext(ctx, target, request.source.Content); err != nil {
+		return fmt.Errorf("write destination: %w", err)
 	}
-
+	if err = target.Sync(); err != nil {
+		return fmt.Errorf("sync destination: %w", err)
+	}
 	return nil
 }
 
-// moveFile moves a file from src to dst. It first attempts os.Rename for efficiency.
-// If rename fails with a cross-device link error (EXDEV), it falls back to copy-then-delete.
-// This happens when users mount temp and backups directories as separate Docker volumes
-// (e.g., on Unraid with split volume mapping), causing them to reside on different filesystems.
-func moveFile(src, dst string) error {
-	err := os.Rename(src, dst)
-	if err == nil {
+// removePublishedFile counts a missing storage folder as a missing file and creates nothing.
+func removePublishedFile(folder storageFolder, fileName string) error {
+	storageRoot, err := folder.openExisting()
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 
-	var linkErr *os.LinkError
-	if !errors.As(err, &linkErr) || !errors.Is(linkErr.Err, syscall.EXDEV) {
+	if err != nil {
 		return err
 	}
 
-	srcFile, err := os.Open(src)
-	if err != nil {
-		return fmt.Errorf("failed to open source file: %w", err)
-	}
-
 	defer func() {
-		_ = srcFile.Close()
+		_ = storageRoot.Close()
 	}()
 
-	dstFile, err := os.Create(dst)
-	if err != nil {
-		return fmt.Errorf("failed to create destination file: %w", err)
-	}
+	return removeFile(storageRoot, fileName)
+}
 
-	defer func() {
-		_ = dstFile.Close()
-	}()
-
-	if _, err = io.Copy(dstFile, srcFile); err != nil {
-		return fmt.Errorf("failed to copy file: %w", err)
-	}
-
-	if err = dstFile.Sync(); err != nil {
-		return fmt.Errorf("failed to sync destination file: %w", err)
-	}
-
-	if err = os.Remove(src); err != nil {
-		return fmt.Errorf("failed to remove source file: %w", err)
+func removeFile(root *os.Root, fileName string) error {
+	err := root.Remove(fileName)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("failed to delete file: %w", err)
 	}
 
 	return nil

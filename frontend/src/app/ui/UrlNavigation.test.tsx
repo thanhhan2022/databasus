@@ -39,25 +39,36 @@ const initialAddress = window.location.href;
 afterEach(() => window.history.replaceState(null, '', initialAddress));
 
 const prepareNavigation = (databases: Database[] = [database]) => {
-  activateSession({ token: 'navigation-session', userId: 'owner-id' });
+  activateSession({ userId: 'owner-id' });
   server.use(
-    mockApi.get('/sign-in-options', 200, { hasAnyUser: true }),
+    mockApi.get('/sign-in-options', 200, {
+      installationType: 'server-x64-docker',
+      hasAnyUser: true,
+      isRegistrationOpen: true,
+    }),
     mockApi.get('/users/{userId}', 200, {
       id: 'owner-id',
       name: 'Owner',
       email: 'owner@example.com',
       role: 'MEMBER',
       status: 'ACTIVE',
+      isRootAdmin: false,
       createdAt: workspace.createdAt,
+      authenticatorAppConnectedAt: null,
+      unusedRecoveryCodeCount: null,
     }),
     mockApi.get('/instance-settings', 200, {
       isAllowExternalRegistrations: false,
       isAllowMemberInvitations: false,
       isMemberAllowedToCreateWorkspaces: false,
-      isTwoFactorAuthRequired: false,
+      twoFactorRequirement: 'OFF',
       isEmailConfigured: false,
+      installationType: 'server-x64-docker',
+      isPublicUrlConfigured: false,
     }),
     mockApi.get('/workspaces', 200, { items: [workspace] }),
+    mockApi.get('/api-tokens', 200, { items: [] }),
+    mockApi.get('/sessions', 200, { items: [] }),
     mockApi.get('/system/disk-usages', 200, {
       usedSpaceBytes: 1,
       totalSpaceBytes: 10,
@@ -110,7 +121,13 @@ describe('Application URL navigation', () => {
       const savedConfig: BackupConfig = {
         databaseId: createdDatabase.id,
         isBackupsEnabled: true,
-        storageId: archiveStorage.id,
+        storages: [
+          {
+            storageId: archiveStorage.id,
+            sync: { storedBackupCount: 0, pendingBackupCount: 0, failingBackupCount: 0 },
+          },
+        ],
+        completedBackupCount: 0,
         encryption: 'NONE',
         cleanup: { pendingFileCount: 0, failedFileCount: 0 },
         settings: {
@@ -147,7 +164,7 @@ describe('Application URL navigation', () => {
         mockApi.post('/logical-backups', 202, {
           id: 'backup-id',
           databaseId: createdDatabase.id,
-          storageId: archiveStorage.id,
+          copies: [{ storageId: archiveStorage.id, status: 'STORED' }],
           status: 'IN_PROGRESS',
           sizeMb: 0,
           rawDatabaseSizeMb: 0,
@@ -248,6 +265,7 @@ describe('Application URL navigation', () => {
     const pendingConfigs = createPendingApiResponse();
     const currentCollection = createPendingApiResponse();
     const databaseReads = vi.spyOn(databaseApi, 'listAllDatabases');
+    const workspaceConfigReads = vi.spyOn(backupConfigApi, 'listAllWorkspaceBackupConfigs');
     let collectionReads = 0;
     let configReads = 0;
     server.use(
@@ -276,6 +294,11 @@ describe('Application URL navigation', () => {
 
       fireEvent.click(retry);
       await waitFor(() => expect(databaseReads).toHaveBeenCalledTimes(3));
+      // The retry cancelled the read whose configuration answer was held; once it settles, the
+      // cancelled attempt has finished and must not have moved the address.
+      await act(async () => {
+        await Promise.allSettled([workspaceConfigReads.mock.results[1].value]);
+      });
       expect(window.location.pathname).toBe(`${databasePath}/config`);
 
       await releaseAndSettle(
@@ -312,6 +335,36 @@ describe('Application URL navigation', () => {
     );
     expect(pushHistory).not.toHaveBeenCalled();
     expect(replaceHistory).toHaveBeenCalledWith(expect.anything(), '', `${databasePath}/backups`);
+  });
+
+  it('keeps a sidebar navigation when the database list answers before the new section renders', async () => {
+    prepareNavigation();
+    const databaseReads = vi.spyOn(databaseApi, 'listAllDatabases');
+    const heldCollection = createPendingApiResponse();
+    server.use(http.get('*/api/v1/databases', () => heldCollection.response));
+    window.history.replaceState(null, '', `/workspaces/${workspace.id}/databases`);
+    const application = renderApp();
+    const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    const isActEnvironment = actEnvironment.IS_REACT_ACT_ENVIRONMENT;
+    try {
+      const profileLink = await screen.findByRole('link', { name: 'Profile' });
+      await waitFor(() => expect(databaseReads).toHaveBeenCalledOnce());
+      const listedDatabases = databaseReads.mock.results[0].value as Promise<Database[]>;
+
+      // Outside act the router commits the new address in a scheduler task, while the released
+      // list reaches the screen in microtasks, as in a browser that is slow to render the section.
+      actEnvironment.IS_REACT_ACT_ENVIRONMENT = false;
+      heldCollection.respond(HttpResponse.json({ items: [database] }));
+      await listedDatabases;
+      profileLink.click();
+
+      expect(await screen.findByRole('textbox', { name: 'Email' })).toBeTruthy();
+      expect(window.location.pathname).toBe('/profile');
+    } finally {
+      actEnvironment.IS_REACT_ACT_ENVIRONMENT = isActEnvironment;
+      application.unmount();
+      heldCollection.cancel();
+    }
   });
 
   it('preserves the addressed database and tab when the viewport crosses the mobile boundary', async () => {
@@ -723,14 +776,12 @@ describe('Application URL navigation', () => {
           request.respond(
             HttpResponse.json({
               ...(step === 'password' ? { outcome: 'COMPLETED' } : {}),
-              token: 'obsolete-session',
               userId: 'owner-id',
-              email: 'owner@example.com',
             }),
           ),
         );
 
-        expect(getSessionSnapshot().token).toBeUndefined();
+        expect(getSessionSnapshot().userId).toBeUndefined();
         expect(window.location.pathname).toBe('/profile');
         expect(await screen.findByPlaceholderText('your@email.com')).toHaveProperty('value', '');
         expect(screen.queryByPlaceholderText('123456')).toBeNull();
@@ -788,7 +839,7 @@ describe('Application URL navigation', () => {
       });
 
       await screen.findByRole('button', { name: 'Return to sign in' });
-      expect(getSessionSnapshot().token).toBeUndefined();
+      expect(getSessionSnapshot().userId).toBeUndefined();
       expect(server.getRequests().some((request) => request.url.endsWith('/github-sessions'))).toBe(
         false,
       );
@@ -865,9 +916,7 @@ describe('Application URL navigation', () => {
       mockApi.get('/databases/{databaseId}', 401, buildProblem('unauthenticated', 401)),
       mockApi.post('/sessions', 200, {
         outcome: 'COMPLETED',
-        token: 'replacement-session',
         userId: 'owner-id',
-        email: 'owner@example.com',
       }),
     );
     window.history.replaceState(null, '', `${databasePath}/config`);
@@ -1092,16 +1141,10 @@ describe('Application URL navigation', () => {
               }
             : {
                 outcome: 'COMPLETED',
-                token: 'signed-in-session',
                 userId: 'owner-id',
-                email: 'owner@example.com',
               },
         ),
-        mockApi.post('/pending-sign-ins/{pendingSignInId}/verify', 200, {
-          token: 'signed-in-session',
-          userId: 'owner-id',
-          email: 'owner@example.com',
-        }),
+        mockApi.post('/pending-sign-ins/{pendingSignInId}/verify', 200, { userId: 'owner-id' }),
       );
       window.history.replaceState(
         null,
@@ -1148,9 +1191,7 @@ describe('Application URL navigation', () => {
       );
       server.use(
         mockApi.post(provider === 'github' ? '/github-sessions' : '/google-sessions', 200, {
-          token: 'oauth-session',
           userId: 'owner-id',
-          email: 'owner@example.com',
         }),
       );
       const previousPath = `/workspaces/${workspace.id}/storages`;
@@ -1209,13 +1250,7 @@ describe('Application URL navigation', () => {
         returnPath,
       }),
     );
-    server.use(
-      mockApi.post('/github-sessions', 200, {
-        token: 'oauth-session',
-        userId: 'owner-id',
-        email: 'owner@example.com',
-      }),
-    );
+    server.use(mockApi.post('/github-sessions', 200, { userId: 'owner-id' }));
     window.history.replaceState(null, '', `/auth/callback?state=${state}&code=private-code`);
     renderApp();
 

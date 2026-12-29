@@ -1,9 +1,10 @@
 import { ActionIcon, Button, Loader, Menu } from '@mantine/core';
-import { ChevronDown, ListFilter } from 'lucide-react';
+import { ChevronDown, Info, ListFilter } from 'lucide-react';
 import { type JSX, useState } from 'react';
-import { useTranslation } from 'react-i18next';
+import { Trans, useTranslation } from 'react-i18next';
 
 import { type Database, DatabaseType, PhysicalDatabaseBackupType } from '@/entities/databases';
+import { storageApi } from '@/entities/storages';
 import { BackupConfigNotice } from '@/pages/databases/backup-config/ui/BackupConfigNotice';
 import { useBackupConfigLoad } from '@/pages/databases/backup-config/ui/useBackupConfigLoad';
 import { physicalBackupsApi } from '@/pages/databases/physical-backups/api/physicalBackupsApi';
@@ -16,8 +17,9 @@ import { PhysicalBackupsFiltersPanelComponent } from '@/pages/databases/physical
 import { PhysicalBackupsTable } from '@/pages/databases/physical-backups/ui/PhysicalBackupsTable';
 import { PhysicalRestoreComponent } from '@/pages/databases/physical-backups/ui/PhysicalRestoreComponent';
 import { usePhysicalBackupActions } from '@/pages/databases/physical-backups/ui/usePhysicalBackupActions';
+import { useSessionQuery } from '@/shared/api';
 import { usePersistentState, usePolledPagedList } from '@/shared/hooks';
-import { translateApiError, useLocale } from '@/shared/i18n';
+import { getWebsitePageUrl, translateApiError, useLocale } from '@/shared/i18n';
 import { formatCompactSizeMb } from '@/shared/lib';
 import { useFeedback } from '@/shared/lib/feedback';
 import { Dialog, ConfirmationComponent, LoadFailure } from '@/shared/ui';
@@ -28,18 +30,21 @@ interface Props {
   database: Database;
   isCanManageDBs: boolean;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  onNavigateToVerifications?: () => void;
 }
 
 export const PhysicalBackupsComponent = ({
   database,
   isCanManageDBs,
   scrollContainerRef,
+  onNavigateToVerifications,
 }: Props): JSX.Element => {
   const { t } = useTranslation();
-  const { formatNumber } = useLocale();
+  const { formatNumber, locale } = useLocale();
   const notify = useFeedback();
   const [backupToDelete, setBackupToDelete] = useState<PhysicalBackupListItem | undefined>();
   const [restoringBackup, setRestoringBackup] = useState<PhysicalBackupListItem | undefined>();
+  const [backupToVerify, setBackupToVerify] = useState<PhysicalBackupListItem | undefined>();
   const [isPitrModalOpen, setIsPitrModalOpen] = useState(false);
   const [showingBackupError, setShowingBackupError] = useState<
     PhysicalBackupListItem | undefined
@@ -89,11 +94,23 @@ export const PhysicalBackupsComponent = ({
 
   const { backupConfig, isBackupConfigLoading, backupConfigError, reloadBackupConfig } =
     useBackupConfigLoad({ databaseId: database.id, workspaceId: database.workspaceId });
+  const configStorageIds = backupConfig?.storages.map((storage) => storage.storageId) ?? [];
+
+  // The marks name their storages; without the names a mark still tells its state.
+  const storagesQuery = useSessionQuery({
+    queryKey: ['physical-backup-copy-storages', database.workspaceId],
+    enabled: configStorageIds.length > 1,
+    queryFn: (signal) => storageApi.listAllStorages(database.workspaceId, { signal }),
+  });
+  const storageNames = new Map(
+    (storagesQuery.data ?? []).map((storage) => [storage.id, storage.name]),
+  );
 
   const backupActions = usePhysicalBackupActions({
     databaseId: database.id,
     refreshBackups,
     reloadBackups,
+    onNavigateToVerifications,
   });
 
   const isIncrementalAllowed =
@@ -108,13 +125,16 @@ export const PhysicalBackupsComponent = ({
     isCanManageDBs,
     cancellingBackupId: backupActions.cancellingBackupId,
     deletingBackupId: backupActions.deletingBackupId,
+    verifyingBackupId: backupActions.verifyingBackupId,
     onCancel: (backupId) => void backupActions.cancelBackup(backupId),
     onDelete: setBackupToDelete,
     onRestore: setRestoringBackup,
+    onVerify: setBackupToVerify,
   };
 
   const isStartRefusedByConfig =
-    backupConfig !== undefined && (!backupConfig.isBackupsEnabled || !backupConfig.storageId);
+    backupConfig !== undefined &&
+    (!backupConfig.isBackupsEnabled || backupConfig.storages.length === 0);
 
   if (isBackupConfigLoading) {
     return (
@@ -215,7 +235,7 @@ export const PhysicalBackupsComponent = ({
         <div className="mt-2 text-sm text-muted">{t('backups.physical.list.startRequirement')}</div>
       )}
 
-      <div className="mt-5 w-full md:max-w-[890px]">
+      <div className="mt-5 w-full md:max-w-[1040px]">
         {firstLoadError !== undefined ? (
           <LoadFailure error={firstLoadError} onRetry={() => void reloadBackups()} />
         ) : (
@@ -229,6 +249,8 @@ export const PhysicalBackupsComponent = ({
                 </div>
               )}
               <PhysicalBackupCards
+                configStorageIds={configStorageIds}
+                storageNames={storageNames}
                 backups={backups}
                 isLoading={isBackupsLoading}
                 actions={rowActions}
@@ -252,6 +274,8 @@ export const PhysicalBackupsComponent = ({
 
             <div className="hidden md:block">
               <PhysicalBackupsTable
+                configStorageIds={configStorageIds}
+                storageNames={storageNames}
                 totalUsageMb={totalUsageMb}
                 backups={backups}
                 isLoading={isBackupsLoading}
@@ -288,6 +312,52 @@ export const PhysicalBackupsComponent = ({
           isDestructive
           actionText={t('common.actions.delete')}
         />
+      )}
+
+      {backupToVerify && (
+        <Dialog
+          opened
+          title={t('backups.physical.list.verifyRestore.title')}
+          onClose={() => setBackupToVerify(undefined)}
+        >
+          <div className="flex items-start gap-3">
+            <Info aria-hidden size={20} className="shrink-0 text-accent" />
+            <div>
+              <Trans
+                i18nKey={
+                  backupToVerify.type === PhysicalBackupType.WAL
+                    ? 'backups.physical.list.verifyRestore.walDescription'
+                    : 'backups.physical.list.verifyRestore.description'
+                }
+                components={{
+                  docsLink: (
+                    <a
+                      href={getWebsitePageUrl('restoreVerification', locale)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    />
+                  ),
+                }}
+              />
+            </div>
+          </div>
+          <div className="mt-5 flex flex-wrap justify-end gap-2">
+            <Button onClick={() => setBackupToVerify(undefined)}>
+              {t('common.actions.cancel')}
+            </Button>
+            <Button
+              variant="filled"
+              loading={backupActions.verifyingBackupId === backupToVerify.id}
+              onClick={async () => {
+                await backupActions.startVerification(backupToVerify);
+                setBackupToVerify(undefined);
+              }}
+              aria-busy={backupActions.verifyingBackupId === backupToVerify.id}
+            >
+              {t('backups.physical.list.verifyRestore.queue')}
+            </Button>
+          </div>
+        </Dialog>
       )}
 
       {/* These three dialogs stay mounted while closed, so their close animation can hand the focus

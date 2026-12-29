@@ -21,7 +21,8 @@ const (
 
 // Schedule names when a recurring run is due. TimeOfDay is "15:04" in UTC, Weekday is 0 to 7 with both 0
 // and 7 meaning Sunday, and DayOfMonth is 1 to 31. In a month without that day, a monthly schedule runs on
-// the month's last day. A cron expression must match a calendar date, so February 31 is refused.
+// the month's last day. A cron expression must match a calendar date, so February 31 is refused. Slots are on
+// the UTC calendar whatever time zone the times passed in carry.
 type Schedule struct {
 	Type           Type
 	TimeOfDay      *string
@@ -98,19 +99,48 @@ func (s Schedule) IsDue(now time.Time, lastRun *time.Time) bool {
 		return true
 	}
 
+	now = now.UTC()
+	lastRunInUtc := lastRun.UTC()
+
 	switch s.Type {
 	case TypeHourly:
-		return now.Sub(*lastRun) >= time.Hour
+		return now.Sub(lastRunInUtc) >= time.Hour
 	case TypeDaily:
-		return s.isDailyDue(now, *lastRun)
+		return s.isDailyDue(now, lastRunInUtc)
 	case TypeWeekly:
-		return s.isWeeklyDue(now, *lastRun)
+		return s.isWeeklyDue(now, lastRunInUtc)
 	case TypeMonthly:
-		return s.isMonthlyDue(now, *lastRun)
+		return s.isMonthlyDue(now, lastRunInUtc)
 	case TypeCron:
-		return s.isCronDue(now, *lastRun)
+		return s.isCronDue(now, lastRunInUtc)
 	default:
 		return false
+	}
+}
+
+// GetNextOccurrence is the first run time strictly after the moment, or zero for a schedule that never
+// runs. An hourly schedule and a weekly or monthly one without its day run a period after the moment,
+// as IsDue measures them from the last run.
+func (s Schedule) GetNextOccurrence(after time.Time) time.Time {
+	if s.isCronWithoutRunDate() {
+		return time.Time{}
+	}
+
+	after = after.UTC()
+
+	switch s.Type {
+	case TypeHourly:
+		return after.Add(time.Hour)
+	case TypeDaily:
+		return s.getNextDailyOccurrence(after)
+	case TypeWeekly:
+		return s.getNextWeeklyOccurrence(after)
+	case TypeMonthly:
+		return s.getNextMonthlyOccurrence(after)
+	case TypeCron:
+		return s.getNextCronOccurrence(after)
+	default:
+		return time.Time{}
 	}
 }
 
@@ -132,6 +162,68 @@ func (s Schedule) GetApproxPeriod() time.Duration {
 	default:
 		return 0
 	}
+}
+
+func (s Schedule) getNextDailyOccurrence(after time.Time) time.Time {
+	if s.TimeOfDay == nil {
+		return time.Date(after.Year(), after.Month(), after.Day()+1, 0, 0, 0, 0, after.Location())
+	}
+
+	slot := s.atTimeOfDay(after)
+	if !slot.After(after) {
+		slot = s.atTimeOfDay(after.AddDate(0, 0, 1))
+	}
+
+	return slot
+}
+
+func (s Schedule) getNextWeeklyOccurrence(after time.Time) time.Time {
+	if s.Weekday == nil {
+		return after.Add(7 * 24 * time.Hour)
+	}
+
+	for daysAhead := range 8 {
+		day := after.AddDate(0, 0, daysAhead)
+		if day.Weekday() != time.Weekday(*s.Weekday%7) {
+			continue
+		}
+
+		if slot := s.atTimeOfDay(day); slot.After(after) {
+			return slot
+		}
+	}
+
+	return time.Time{}
+}
+
+func (s Schedule) getNextMonthlyOccurrence(after time.Time) time.Time {
+	if s.DayOfMonth == nil {
+		return getStartOfMonth(after).AddDate(0, 1, 0)
+	}
+
+	for monthsAhead := range 2 {
+		month := getStartOfMonth(after).AddDate(0, monthsAhead, 0)
+		slotDay := min(*s.DayOfMonth, getDaysInMonth(month))
+
+		if slot := s.atTimeOfDay(month.AddDate(0, 0, slotDay-1)); slot.After(after) {
+			return slot
+		}
+	}
+
+	return time.Time{}
+}
+
+func (s Schedule) getNextCronOccurrence(after time.Time) time.Time {
+	if s.CronExpression == nil || *s.CronExpression == "" {
+		return time.Time{}
+	}
+
+	cronSchedule, err := parseCron(*s.CronExpression)
+	if err != nil {
+		return time.Time{}
+	}
+
+	return cronSchedule.Next(after)
 }
 
 func (s Schedule) isDailyDue(now, lastRun time.Time) bool {
@@ -206,7 +298,7 @@ func (s Schedule) isCronDue(now, lastRun time.Time) bool {
 		return false
 	}
 
-	return !now.Before(cronSchedule.Next(lastRun.UTC()))
+	return !now.Before(cronSchedule.Next(lastRun))
 }
 
 // isCronWithoutRunDate looks from a fixed leap year, because whether a day exists in a month does not depend

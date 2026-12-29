@@ -13,8 +13,10 @@ type ConsoleCommandKind string
 const (
 	ConsoleCommandListAdmins       ConsoleCommandKind = "list-admins"
 	ConsoleCommandCreateUser       ConsoleCommandKind = "create-user"
+	ConsoleCommandCreateAPIToken   ConsoleCommandKind = "create-api-token"
 	ConsoleCommandResetPassword    ConsoleCommandKind = "reset-password"
 	ConsoleCommandDisableTwoFactor ConsoleCommandKind = "disable-2fa"
+	ConsoleCommandResetTwoFactor   ConsoleCommandKind = "reset-2fa"
 )
 
 type ConsoleCommand struct {
@@ -22,9 +24,10 @@ type ConsoleCommand struct {
 	Email       string
 	NewPassword string
 	// Password, Role and Name describe the account ConsoleCommandCreateUser creates.
-	Password string
-	Role     string
-	Name     string
+	Password               string
+	ShouldGeneratePassword bool
+	Role                   string
+	Name                   string
 }
 
 // RunConsoleCommand performs one console command and returns the text to print. It starts no
@@ -35,10 +38,20 @@ func (a *App) RunConsoleCommand(ctx context.Context, command ConsoleCommand) (st
 		return a.listAdmins(ctx)
 	case ConsoleCommandCreateUser:
 		return a.createUser(ctx, command)
+	case ConsoleCommandCreateAPIToken:
+		token, err := a.usersModule.CreateAPITokenFromConsole(ctx, command.Email)
+		if err != nil {
+			a.logger.ErrorContext(ctx, "failed to create api token", slog.Any("error", err))
+			return "", err
+		}
+
+		return token, nil
 	case ConsoleCommandResetPassword:
 		return a.resetPassword(ctx, command)
 	case ConsoleCommandDisableTwoFactor:
 		return a.disableTwoFactor(ctx)
+	case ConsoleCommandResetTwoFactor:
+		return a.resetTwoFactor(ctx, command)
 	default:
 		return "", fmt.Errorf("%w: %q", ErrUnknownConsoleCommand, command.Kind)
 	}
@@ -59,10 +72,11 @@ func (a *App) listAdmins(ctx context.Context) (string, error) {
 
 func (a *App) createUser(ctx context.Context, command ConsoleCommand) (string, error) {
 	outcome, err := a.usersModule.CreateUserFromConsole(ctx, users.ConsoleUserRequest{
-		Email:    command.Email,
-		Password: command.Password,
-		Role:     command.Role,
-		Name:     command.Name,
+		Email:                  command.Email,
+		Password:               command.Password,
+		ShouldGeneratePassword: command.ShouldGeneratePassword,
+		Role:                   command.Role,
+		Name:                   command.Name,
 	})
 	if err != nil {
 		a.logger.ErrorContext(ctx, "failed to create the account", slog.Any("error", err))
@@ -100,10 +114,27 @@ func (a *App) disableTwoFactor(ctx context.Context) (string, error) {
 	}
 
 	if isChanged {
-		return "Two-factor authentication is now off. The next password sign-in needs no code.", nil
+		return "Two-factor authentication is now off. The next password sign-in of an account " +
+			"without an authenticator app needs no code.", nil
 	}
 
 	return "Two-factor authentication was already off. Nothing changed.", nil
+}
+
+func (a *App) resetTwoFactor(ctx context.Context, command ConsoleCommand) (string, error) {
+	isReset, err := a.usersModule.ResetAuthenticatorAppFromConsole(ctx, command.Email)
+	if err != nil {
+		a.logger.ErrorContext(ctx, "failed to reset the authenticator app", slog.Any("error", err))
+
+		return "", fmt.Errorf("reset the authenticator app: %w", err)
+	}
+
+	if isReset {
+		return fmt.Sprintf("The authenticator app and recovery codes of %s are removed. "+
+			"The next password sign-in follows the instance's second factor setting.", command.Email), nil
+	}
+
+	return fmt.Sprintf("%s has no authenticator app. Nothing changed.", command.Email), nil
 }
 
 // renderConsoleUserOutcome is the line the operator reads. A rerun says the password was not
@@ -120,6 +151,11 @@ func renderConsoleUserOutcome(outcome users.ConsoleUserOutcome) string {
 	line := fmt.Sprintf("Created account %s with the %s role.", outcome.User.Email, outcome.User.Role)
 	if outcome.IsBootstrapAdmin {
 		line += " It is the administrator of this instance."
+	}
+
+	line += "\nName: " + outcome.User.Name
+	if outcome.GeneratedPassword != "" {
+		line += "\nPassword: " + outcome.GeneratedPassword
 	}
 
 	return line

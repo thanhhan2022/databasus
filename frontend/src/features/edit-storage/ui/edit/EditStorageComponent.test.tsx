@@ -14,6 +14,7 @@ import { mockApi, setUpMockApi } from '@/shared/lib/test/mockApi';
 import { watchNoticeTimer } from '@/shared/lib/test/noticeTimer';
 import { createPendingApiResponse } from '@/shared/lib/test/pendingApiResponse';
 import { renderScreen } from '@/shared/lib/test/renderScreen';
+import { stubClipboard, stubClipboardUnavailable } from '@/shared/lib/test/stubClipboard';
 
 const mockServer = setUpMockApi();
 
@@ -163,9 +164,7 @@ describe('EditStorageComponent', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
 
     expect(
-      await screen.findByText(
-        'The storage could not be reached: the bucket databasus-backups does not exist',
-      ),
+      await screen.findByText('Storage test failed: the bucket databasus-backups does not exist'),
     ).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
   });
@@ -178,7 +177,7 @@ it.each(
 )(
   'ignores a connection test $outcome after the $changedContext changes',
   async ({ changedContext, outcome }) => {
-    activateSession({ token: 'original-session', userId: 'owner-id' });
+    activateSession({ userId: 'owner-id' });
     const previousTest = createPendingApiResponse();
     const currentTest = createPendingApiResponse();
     const fetchObservation = vi.spyOn(globalThis, 'fetch');
@@ -209,8 +208,7 @@ it.each(
     if (changedContext === 'storage')
       screenView.rerender(savedStorageEditor({ ...savedS3Storage, id: 'replacement-storage' }));
 
-    if (changedContext === 'session')
-      act(() => activateSession({ token: 'replacement-session', userId: 'owner-id' }));
+    if (changedContext === 'session') act(() => activateSession({ userId: 'owner-id' }));
 
     if (changedContext === 'unmount') screenView.unmount();
     else {
@@ -552,7 +550,7 @@ describe('SFTP credentials', () => {
   });
 });
 
-function SftpLocaleControl() {
+function LocaleControl() {
   const { setLocale } = useLocale();
   return <button onClick={() => setLocale('ru')}>Russian</button>;
 }
@@ -560,7 +558,7 @@ function SftpLocaleControl() {
 it('translates guidance and validation while preserving the SFTP draft when the locale changes', async () => {
   const { user } = renderScreen(
     <>
-      <SftpLocaleControl />
+      <LocaleControl />
       {savedStorageEditor(savedSftpStorage(['PASSWORD']))}
     </>,
   );
@@ -595,7 +593,7 @@ it.each(
 )(
   'ignores a pending SFTP save $outcome after the $changedContext changes',
   async ({ changedContext, outcome }) => {
-    activateSession({ token: 'save-session', userId: 'owner-id' });
+    activateSession({ userId: 'owner-id' });
     const pendingSave = createPendingApiResponse();
     const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
     const onChanged = vi.fn();
@@ -637,8 +635,7 @@ it.each(
 
     if (changedContext === 'storage') view.rerender(editor({ ...storage, id: 'other-storage' }));
 
-    if (changedContext === 'session')
-      act(() => activateSession({ token: 'new-session', userId: 'owner-id' }));
+    if (changedContext === 'session') act(() => activateSession({ userId: 'owner-id' }));
 
     if (changedContext === 'unmount') view.unmount();
     await act(async () => {
@@ -838,6 +835,22 @@ const providerStoragesCreatedOnly: Pick<
 const getProviderField = (label: string) =>
   screen.getByLabelText(label, { selector: 'input:not([type="radio"]),textarea' });
 
+const invalidEndpoint = 'https://gateway/s3//';
+const savedS3StorageAt = (s3Endpoint: string): Storage => ({
+  ...savedS3Storage,
+  settings: { ...savedS3Storage.settings, s3Endpoint },
+});
+
+const getTestButton = () =>
+  screen.getByRole('button', { name: 'Test connection' }) as HTMLButtonElement;
+
+const fillProviderFields = (fields: Record<string, string>) => {
+  for (const [label, value] of Object.entries(fields))
+    fireEvent.change(getProviderField(label), { target: { value } });
+};
+
+const s3Keys = { 'Access key': 'new-access-key', 'Secret key': 'new-secret-key' };
+
 // Records every storage the form creates and answers it with the storage the request describes.
 const mockCreation = () => {
   const sentStorages: ApiComponents['schemas']['StorageCreate'][] = [];
@@ -885,8 +898,7 @@ describe('EditStorageComponent providers', () => {
       await renderNewStorageForm(typeLabel);
 
       if (authMethodLabel) fireEvent.click(screen.getByRole('radio', { name: authMethodLabel }));
-      for (const [label, value] of Object.entries(entered))
-        fireEvent.change(getProviderField(label), { target: { value } });
+      fillProviderFields(entered);
       fireEvent.click(screen.getByRole('button', { name: /Test connection/ }));
       fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
 
@@ -961,23 +973,61 @@ describe('EditStorageComponent providers', () => {
     });
   });
 
-  it('sends the entered keys when S3 keys of a saved storage are entered again', async () => {
-    mockServer.use(mockApi.post('/storage-tests', 200, { isConnected: true }));
-    const sentUpdates = mockUpdate();
-    renderSavedStorageForm(savedS3Storage);
+  it.each([
+    [undefined, 'Access key'],
+    ['gateway:9000/s3', 'Access key'],
+    ['http://[fe80::1%25eth0]:9000', 'Secret key'],
+    ['http://gateway:9000/', 'Access key'],
+    ['http://gateway:9000/s3', 'Secret key'],
+    ['', 'Access key'],
+  ] as const)(
+    'tests and saves S3 endpoint %s after entering %s first',
+    async (endpoint, firstKey) => {
+      mockServer.use(mockApi.post('/storage-tests', 200, { isConnected: true }));
+      const sentUpdates = mockUpdate();
 
-    fireEvent.change(getProviderField('Access key'), { target: { value: 'new-access-key' } });
-    fireEvent.change(getProviderField('Secret key'), { target: { value: 'new-secret-key' } });
-    fireEvent.click(screen.getByRole('button', { name: /Test connection/ }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+      renderSavedStorageForm(
+        endpoint === undefined ? savedS3Storage : savedS3StorageAt(invalidEndpoint),
+      );
 
-    await waitFor(() => expect(sentUpdates).toHaveLength(1));
-    expect(sentUpdates[0].settings).toEqual({
-      ...savedS3Storage.settings,
-      s3AccessKey: 'new-access-key',
-      s3SecretKey: 'new-secret-key',
-    });
-  });
+      if (endpoint !== undefined) {
+        fillProviderFields({ Endpoint: endpoint });
+
+        expect(getTestButton().disabled).toBe(true);
+      }
+
+      const secondKey = firstKey === 'Access key' ? 'Secret key' : 'Access key';
+
+      fillProviderFields({ [firstKey]: s3Keys[firstKey] });
+
+      if (endpoint !== undefined) {
+        expect(getTestButton().disabled).toBe(true);
+        const description = getProviderField(secondKey).getAttribute('aria-describedby');
+        expect(document.getElementById(description ?? '')?.textContent).toBe(
+          en.common.messages.addressChangedEnterSecretAgain,
+        );
+      }
+
+      fillProviderFields({ [secondKey]: s3Keys[secondKey] });
+      fireEvent.click(getTestButton());
+      fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+
+      await waitFor(() => expect(sentUpdates).toHaveLength(1));
+
+      const requests = mockServer.getRequests();
+      expect(requests.map((request) => request.method)).toEqual(['POST', 'PUT']);
+
+      const settings = {
+        ...savedS3Storage.settings,
+        s3AccessKey: 'new-access-key',
+        s3SecretKey: 'new-secret-key',
+        ...(endpoint && { s3Endpoint: endpoint }),
+      };
+
+      expect((await requests[0].json()).settings).toStrictEqual(settings);
+      expect(sentUpdates[0].settings).toStrictEqual(settings);
+    },
+  );
 });
 
 describe('EditStorageComponent address change', () => {
@@ -988,10 +1038,7 @@ describe('EditStorageComponent address change', () => {
     settings,
   });
 
-  const savedS3AtEndpoint = savedStorageWith({
-    ...savedS3Storage.settings,
-    s3Endpoint: 'https://s3.example.com',
-  });
+  const savedS3AtEndpoint = savedS3StorageAt('https://s3.example.com');
 
   const savedFtp = savedStorageWith({
     type: 'FTP',
@@ -1027,20 +1074,6 @@ describe('EditStorageComponent address change', () => {
     endpoint: 'https://blob.example.com',
   });
 
-  const getTestButton = () =>
-    screen.getByRole('button', { name: 'Test connection' }) as HTMLButtonElement;
-
-  it('shows the message under both keys and offers no test when the S3 endpoint changes', () => {
-    renderSavedStorageForm(savedS3AtEndpoint);
-
-    fireEvent.change(getProviderField('Endpoint'), {
-      target: { value: 'https://moved.example.com' },
-    });
-
-    expect(screen.getAllByText(addressChangedMessage)).toHaveLength(2);
-    expect(getTestButton().disabled).toBe(true);
-  });
-
   it('takes back the save control when the S3 endpoint changes after a successful test', async () => {
     mockServer.use(mockApi.post('/storage-tests', 200, { isConnected: true }));
     renderSavedStorageForm(savedS3AtEndpoint);
@@ -1051,23 +1084,13 @@ describe('EditStorageComponent address change', () => {
     fireEvent.click(getTestButton());
     await screen.findByRole('button', { name: 'Save' });
 
-    fireEvent.change(getProviderField('Endpoint'), {
-      target: { value: 'https://moved.example.com' },
-    });
+    fillProviderFields({ Endpoint: 'https://moved.example.com' });
 
     expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+    expect(screen.getAllByText(addressChangedMessage)).toHaveLength(2);
     expect(getTestButton().disabled).toBe(true);
-  });
 
-  it('removes the message and offers the test when the S3 endpoint returns to the saved value', () => {
-    renderSavedStorageForm(savedS3AtEndpoint);
-
-    fireEvent.change(getProviderField('Endpoint'), {
-      target: { value: 'https://moved.example.com' },
-    });
-    fireEvent.change(getProviderField('Endpoint'), {
-      target: { value: 'https://s3.example.com' },
-    });
+    fillProviderFields({ Endpoint: 'https://s3.example.com' });
 
     expect(screen.queryByText(addressChangedMessage)).toBeNull();
     expect(getTestButton().disabled).toBe(false);
@@ -1202,5 +1225,464 @@ describe('EditStorageComponent address change', () => {
 
     expect(screen.queryByText(addressChangedMessage)).toBeNull();
     expect(getTestButton().disabled).toBe(false);
+  });
+});
+
+describe('EditStorageComponent Neon Object Storage', () => {
+  const neonEndpoint = 'https://br-dark-river-123456.storage.c-9.us-east-2.aws.neon.tech';
+  const fakeAccessKey = `nak_live_${'0a1b2c3d'.repeat(4)}`;
+  const fakeSecretKey = `nsk_live_${'9f8e7d6c'.repeat(8)}`;
+  const consoleBlock = [
+    '# S3-compatible storage. Generate a credential to fill in the key ID + secret.',
+    `AWS_ENDPOINT_URL_S3="${neonEndpoint}"`,
+    `AWS_ACCESS_KEY_ID="${fakeAccessKey}"`,
+    `AWS_SECRET_ACCESS_KEY="${fakeSecretKey}"`,
+    'AWS_REGION="us-east-2"',
+  ].join('\n');
+  const blockWithHiddenKeys = [
+    `AWS_ENDPOINT_URL_S3="${neonEndpoint}"`,
+    'AWS_ACCESS_KEY_ID="••••••••"',
+    'AWS_SECRET_ACCESS_KEY="••••••••"',
+    'AWS_REGION="us-east-2"',
+  ].join('\n');
+  const neonPasteTexts = en.storages.edit.s3.neonPaste;
+
+  const getFieldValue = (label: string) => (getProviderField(label) as HTMLInputElement).value;
+
+  it('sends type S3 with the pasted credentials and the typed bucket when a Neon storage is created', async () => {
+    const sentStorages = mockCreation();
+    const { user } = await renderNewStorageForm('Neon Object Storage');
+    stubClipboard(async () => consoleBlock);
+
+    fireEvent.change(getProviderField('S3 Bucket'), { target: { value: 'databasus-bucket' } });
+    await user.click(screen.getByRole('button', { name: neonPasteTexts.pasteFromClipboard }));
+    await screen.findByDisplayValue(neonEndpoint);
+    await user.click(screen.getByRole('button', { name: 'Test connection' }));
+    await user.click(await screen.findByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(sentStorages).toHaveLength(1));
+    expect(sentStorages[0].settings).toEqual({
+      type: 'S3',
+      s3Bucket: 'databasus-bucket',
+      s3Region: 'us-east-2',
+      s3AccessKey: fakeAccessKey,
+      s3SecretKey: fakeSecretKey,
+      s3Endpoint: neonEndpoint,
+      isVirtualHostedStyle: false,
+      isSkipTlsVerify: false,
+    });
+  });
+
+  it('shows the Neon endpoint and region examples when Neon Object Storage is chosen', async () => {
+    await renderNewStorageForm('Neon Object Storage');
+
+    expect(getProviderField('Endpoint').getAttribute('placeholder')).toBe(
+      'https://br-<branch>.storage.<cell>.<region>.aws.neon.tech',
+    );
+    expect(getProviderField('Region').getAttribute('placeholder')).toBe('us-east-2');
+  });
+
+  it('keeps the typed bucket when Neon Object Storage is chosen after S3', async () => {
+    const { user } = await renderNewStorageForm('S3');
+
+    fireEvent.change(getProviderField('S3 Bucket'), { target: { value: 'typed-bucket' } });
+    await user.click(screen.getByRole('combobox', { name: 'Type' }));
+    await user.click(await screen.findByRole('option', { name: 'Neon Object Storage' }));
+
+    expect(
+      await screen.findByRole('button', { name: neonPasteTexts.pasteFromClipboard }),
+    ).toBeTruthy();
+    expect(getFieldValue('S3 Bucket')).toBe('typed-bucket');
+  });
+
+  it('links to the Russian guide page when the form is in Russian', async () => {
+    const { user } = renderScreen(
+      <EditStorageComponent
+        workspaceId="workspace-id"
+        isShowClose={false}
+        onClose={() => {}}
+        isShowName
+        onChanged={() => {}}
+      />,
+      { locale: 'ru' },
+    );
+
+    await user.click(screen.getByRole('combobox', { name: ru.common.fields.type }));
+    await user.click(await screen.findByRole('option', { name: 'Neon Object Storage' }));
+
+    expect(
+      screen.getByRole('link', { name: ru.storages.edit.s3.neonPaste.guide }).getAttribute('href'),
+    ).toBe('https://databasus.com/ru/storages/neon-object-storage/');
+    expect(screen.queryByRole('link', { name: ru.storages.edit.s3.cloudflareR2Guide })).toBeNull();
+  });
+
+  it('warns and leaves the key fields when the pasted block holds placeholder keys', async () => {
+    const { user } = await renderNewStorageForm('Neon Object Storage');
+    stubClipboard(async () => blockWithHiddenKeys);
+
+    fireEvent.change(getProviderField('Access key'), { target: { value: 'typed-access-key' } });
+    await user.click(screen.getByRole('button', { name: neonPasteTexts.pasteFromClipboard }));
+
+    expect(await screen.findByText(neonPasteTexts.parsedWithoutKeys)).toBeTruthy();
+    expect(getFieldValue('Endpoint')).toBe(neonEndpoint);
+    expect(getFieldValue('Region')).toBe('us-east-2');
+    expect(getFieldValue('Access key')).toBe('typed-access-key');
+    expect(getFieldValue('Secret key')).toBe('');
+  });
+
+  it('reports an error and changes nothing when the pasted text is unrelated', async () => {
+    const { user } = await renderNewStorageForm('Neon Object Storage');
+    stubClipboard(async () => 'not a credentials block');
+
+    fireEvent.change(getProviderField('S3 Bucket'), { target: { value: 'typed-bucket' } });
+    await user.click(screen.getByRole('button', { name: neonPasteTexts.pasteFromClipboard }));
+
+    expect(await screen.findByText(neonPasteTexts.notNeonCredentials)).toBeTruthy();
+    expect(getFieldValue('S3 Bucket')).toBe('typed-bucket');
+    for (const label of ['Region', 'Access key', 'Secret key', 'Endpoint'])
+      expect(getFieldValue(label)).toBe('');
+  });
+
+  it('fills the fields from the offered field when the clipboard API is unavailable', async () => {
+    const { user } = await renderNewStorageForm('Neon Object Storage');
+    stubClipboardUnavailable();
+
+    await user.click(screen.getByRole('button', { name: neonPasteTexts.pasteFromClipboard }));
+    fireEvent.change(await screen.findByRole('textbox', { name: en.app.clipboardPaste.title }), {
+      target: { value: consoleBlock },
+    });
+    await user.click(screen.getByRole('button', { name: en.app.clipboardPaste.submit }));
+
+    await waitFor(() => expect(getFieldValue('Endpoint')).toBe(neonEndpoint));
+    expect(getFieldValue('Region')).toBe('us-east-2');
+    expect(getFieldValue('Access key')).toBe(fakeAccessKey);
+    expect(getFieldValue('Secret key')).toBe(fakeSecretKey);
+  });
+
+  it('reports that the clipboard could not be read and changes nothing when reading is refused', async () => {
+    const { user } = await renderNewStorageForm('Neon Object Storage');
+    stubClipboard(async () => {
+      throw new DOMException('Read permission denied', 'NotAllowedError');
+    });
+
+    await user.click(screen.getByRole('button', { name: neonPasteTexts.pasteFromClipboard }));
+
+    expect(await screen.findByText(neonPasteTexts.clipboardReadFailed)).toBeTruthy();
+    for (const label of ['Region', 'Access key', 'Secret key', 'Endpoint'])
+      expect(getFieldValue(label)).toBe('');
+  });
+
+  it('sends no request, keeps the secret key masked and shows no key when a block is pasted', async () => {
+    const { user } = await renderNewStorageForm('Neon Object Storage');
+    stubClipboard(async () => consoleBlock);
+
+    await user.click(screen.getByRole('button', { name: neonPasteTexts.pasteFromClipboard }));
+    const confirmation = await screen.findByText(neonPasteTexts.parsed);
+
+    expect(mockServer.getRequests()).toHaveLength(0);
+    expect(getProviderField('Secret key').getAttribute('type')).toBe('password');
+    expect(getFieldValue('Secret key')).toBe(fakeSecretKey);
+    expect(confirmation.textContent).not.toContain(fakeAccessKey);
+    expect(document.body.textContent).not.toContain(fakeAccessKey);
+    expect(document.body.textContent).not.toContain(fakeSecretKey);
+  });
+
+  it('opens a saved storage at a Neon endpoint with the Neon paste and guide link', () => {
+    renderSavedStorageForm(savedS3StorageAt(neonEndpoint));
+
+    expect(screen.getByText('S3')).toBeTruthy();
+    expect(screen.getByRole('button', { name: neonPasteTexts.pasteFromClipboard })).toBeTruthy();
+    expect(screen.getByRole('link', { name: neonPasteTexts.guide }).getAttribute('href')).toBe(
+      'https://databasus.com/storages/neon-object-storage/',
+    );
+  });
+
+  it('opens a saved storage at a Cloudflare R2 endpoint without the Neon paste', () => {
+    renderSavedStorageForm(savedS3StorageAt('https://0123456789abcdef.r2.cloudflarestorage.com'));
+
+    expect(screen.queryByRole('button', { name: neonPasteTexts.pasteFromClipboard })).toBeNull();
+    expect(screen.queryByRole('link', { name: neonPasteTexts.guide })).toBeNull();
+    expect(screen.getByRole('link', { name: en.storages.edit.s3.cloudflareR2Guide })).toBeTruthy();
+  });
+});
+
+describe('EditStorageComponent local sub-path', () => {
+  it('shows the resulting folder while the sub-path is typed and sends it when the storage is saved', async () => {
+    const sentStorages = mockCreation();
+    await renderNewStorageForm('Local storage');
+
+    fireEvent.click(screen.getByText('Advanced settings'));
+
+    expect(screen.getByText('/databasus-data/backups')).toBeTruthy();
+    expect(screen.getByText(en.storages.edit.local.mountHint)).toBeTruthy();
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Sub-path' }), {
+      target: { value: 'nfs/team-a' },
+    });
+
+    expect(screen.getByText('/databasus-data/backups/nfs/team-a')).toBeTruthy();
+    expect(screen.getByText(en.storages.edit.local.mountHint)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(sentStorages).toHaveLength(1));
+    expect(sentStorages[0].settings).toEqual({ type: 'LOCAL', subPath: 'nfs/team-a' });
+  });
+
+  it('shows the sub-path of a saved local storage in open advanced settings without letting it change', () => {
+    renderSavedStorageForm({
+      id: 'storage-id',
+      workspaceId: 'workspace-id',
+      name: 'Team A',
+      settings: { type: 'LOCAL', subPath: 'team-a' },
+    });
+
+    const subPathField = screen.getByRole('textbox', { name: 'Sub-path' });
+
+    expect(subPathField).toHaveProperty('value', 'team-a');
+    expect(subPathField).toHaveProperty('disabled', true);
+    expect(screen.getByText('/databasus-data/backups/team-a')).toBeTruthy();
+  });
+});
+
+describe('S3 deletion protection', () => {
+  it('explains protection failures when testing a changed bucket', async () => {
+    const sent: unknown[] = [];
+    mockServer.use(
+      http.post(`*${API_BASE_PATH}/storage-tests`, async ({ request }) => {
+        sent.push(await request.json());
+        return HttpResponse.json({
+          isConnected: false,
+          failureCode: 'OBJECT_LOCK_VERIFICATION_FAILED',
+          multipartStage: 'READ_BACK',
+          error: 'Retention period too short',
+        });
+      }),
+    );
+    renderSavedStorageForm({
+      ...savedS3Storage,
+      settings: {
+        ...savedS3Storage.settings,
+        type: 'S3',
+        s3Bucket: 'original',
+        objectLockDays: 30,
+        isVirtualHostedStyle: false,
+        isSkipTlsVerify: false,
+      },
+    });
+    const duration = screen.getByLabelText(en.storages.lock.label);
+    fireEvent.change(duration, { target: { value: '45' } });
+    fireEvent.change(getProviderField('S3 Bucket'), { target: { value: 'replacement' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(await screen.findByText(en.storages.lock.clearing)).toBeTruthy();
+    expect(screen.getByText(/Could not verify protection.*45/)).toBeTruthy();
+    expect(screen.getByText('Retention period too short')).toBeTruthy();
+    expect(screen.queryByText(en.storages.multipart.read)).toBeNull();
+    expect(
+      screen.getByRole('link', { name: en.storages.lock.requirements }).getAttribute('href'),
+    ).toContain('#s3-object-lock-requirements');
+    expect(sent).toEqual([
+      expect.objectContaining({
+        settings: expect.objectContaining({ s3Bucket: 'replacement', objectLockDays: 45 }),
+      }),
+    ]);
+    expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+  });
+  it('tests the current duration directly after editing a protected draft', async () => {
+    const sent: unknown[] = [];
+    mockServer.use(
+      http.post(`*${API_BASE_PATH}/storage-tests`, async ({ request }) => {
+        sent.push(await request.json());
+        return HttpResponse.json({ isConnected: true });
+      }),
+    );
+    renderSavedStorageForm(savedS3Storage);
+    fireEvent.click(screen.getByText('Advanced settings'));
+    const duration = screen.getByLabelText(en.storages.lock.label);
+    const testButton = () => screen.getByRole('button', { name: 'Test connection' });
+    fireEvent.change(duration, { target: { value: '0' } });
+    expect(screen.getByText(en.storages.lock.invalid)).toBeTruthy();
+    fireEvent.change(duration, { target: { value: '30' } });
+    fireEvent.change(duration, { target: { value: '45' } });
+    expect(sent).toHaveLength(0);
+    fireEvent.click(testButton());
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await screen.findByRole('button', { name: 'Save' });
+    expect(sent).toEqual([
+      expect.objectContaining({ settings: { ...savedS3Storage.settings, objectLockDays: 45 } }),
+    ]);
+    fireEvent.change(duration, { target: { value: '' } });
+    expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+    expect(testButton()).toBeTruthy();
+  });
+});
+it.each([
+  ['INITIATE', 'initiate'],
+  ['UPLOAD_PART', 'part'],
+  ['COMPLETE', 'complete'],
+  ['READ_BACK', 'read'],
+] as const)('explains a multipart failure during %s', async (multipartStage, key) => {
+  const error = '<b>Provider</b> {{bucket}}';
+  mockServer.use(
+    mockApi.post('/storage-tests', 200, { isConnected: false, multipartStage, error }),
+  );
+  renderScreen(
+    <>
+      <LocaleControl />
+      {savedStorageEditor(savedS3Storage)}
+    </>,
+  );
+  fireEvent.change(getProviderField('S3 Bucket'), { target: { value: 'changed' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+  expect(await screen.findByText(en.storages.multipart[key])).toBeTruthy();
+  expect(screen.getByText(error)).toBeTruthy();
+  expect(screen.queryByText(/Storage test failed/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Russian' }));
+  expect(await screen.findByText(ru.storages.multipart[key])).toBeTruthy();
+  expect(screen.getByText(error)).toBeTruthy();
+});
+
+describe('EditStorageComponent S3 endpoint guidance', () => {
+  const messages = en.storages.edit.s3;
+  const enableVirtualHosting = () => {
+    fireEvent.click(screen.getByText('Advanced settings'));
+    const toggle = screen.getByRole('checkbox', { name: messages.useVirtualHostedStyle });
+
+    fireEvent.click(toggle);
+
+    return toggle;
+  };
+
+  const expectBlocked = (message: string) => {
+    expect(mockServer.getRequests()).toHaveLength(0);
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(getTestButton().disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+  };
+
+  it('blocks invalid addresses and recovers when only the offending field changes', async () => {
+    await renderNewStorageForm('S3');
+    fillProviderFields({ 'S3 Bucket': 'archive', ...s3Keys });
+
+    for (const [endpoint, message] of [
+      ['https://', messages.invalidHost],
+      ['https://{account}.example.com', messages.invalidHost],
+      ['http://[fe80::1%25]:9000', messages.invalidHost],
+      ['http://[fe80::1%25a%2fb]', messages.invalidHost],
+      ['ftp://host', messages.invalidScheme],
+      ['https:/host', messages.invalidScheme],
+      ['192.168.1.10:/s3', messages.invalidScheme],
+      ['[::1]:/s3', messages.invalidScheme],
+      ['https://@host', messages.removeCredentials],
+      ['https://user:token@host', messages.removeCredentials],
+      ['host?', messages.removeSuffix],
+      ['host#', messages.removeSuffix],
+      ...['/s3//', '/a//b', '/.', '/../b', '/%61', '/a@b', '/a:/b', '/a\\b'].map((path) => [
+        'host' + path,
+        messages.invalidPath,
+      ]),
+    ]) {
+      fillProviderFields({ Endpoint: endpoint });
+
+      expectBlocked(message);
+      expect(document.body.textContent).not.toContain('token');
+    }
+
+    for (const endpoint of ['http://192.168.1.10:/s3', 'https://[::1]:/s3', 'gateway/s3']) {
+      fillProviderFields({ Endpoint: endpoint });
+
+      expect(getTestButton().disabled).toBe(false);
+    }
+
+    const toggle = enableVirtualHosting();
+
+    expectBlocked(messages.disableVirtualHosting);
+
+    fillProviderFields({ Endpoint: 'https://gateway.example.com/' });
+
+    expect((toggle as HTMLInputElement).checked).toBe(true);
+    expect(screen.queryByText(messages.disableVirtualHosting)).toBeNull();
+    expect(getTestButton().disabled).toBe(false);
+
+    fillProviderFields({ Region: 'us-east-1/path' });
+
+    expect(getTestButton().disabled).toBe(false);
+
+    fillProviderFields({ Endpoint: '' });
+
+    expectBlocked(messages.invalidRegion);
+    expect(getProviderField('Region').getAttribute('aria-invalid')).toBe('true');
+
+    for (const region of ['a'.repeat(64), '-a', 'a-']) {
+      fillProviderFields({ Region: region });
+
+      expectBlocked(messages.invalidRegion);
+    }
+
+    for (const region of ['us-east-1', 'a', 'z'.repeat(63), '']) {
+      fillProviderFields({ Region: region });
+
+      expect(screen.queryByText(messages.invalidRegion)).toBeNull();
+      expect(getTestButton().disabled).toBe(false);
+    }
+  });
+
+  it('translates the correction without repeating the pasted address or token', async () => {
+    renderScreen(
+      <>
+        <LocaleControl />
+        {savedStorageEditor(savedS3StorageAt(invalidEndpoint))}
+      </>,
+    );
+
+    expectBlocked(messages.invalidPath);
+
+    fillProviderFields({ Endpoint: 'gateway/s3' });
+
+    expect(screen.getAllByText(en.common.messages.addressChangedEnterSecretAgain)).toHaveLength(2);
+    expect(getTestButton().disabled).toBe(true);
+
+    fillProviderFields({ Endpoint: invalidEndpoint });
+
+    expect(screen.queryByText(en.common.messages.addressChangedEnterSecretAgain)).toBeNull();
+    expectBlocked(messages.invalidPath);
+
+    const endpoint = 'server.example.com?key=private-token';
+
+    fillProviderFields({ Endpoint: endpoint, ...s3Keys });
+
+    expectBlocked(messages.removeSuffix);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Russian' }));
+
+    expect(await screen.findByText(ru.storages.edit.s3.removeSuffix)).toBeTruthy();
+    expect(screen.getByDisplayValue(endpoint)).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/server\.example\.com|private-token/);
+  });
+
+  it('reuses saved keys when virtual hosting is switched back off for a gateway', async () => {
+    mockServer.use(mockApi.post('/storage-tests', 200, { isConnected: true }));
+    const gateway = savedS3StorageAt('https://gateway/s3');
+
+    renderSavedStorageForm(gateway);
+
+    fillProviderFields({ 'S3 Bucket': 'another' });
+
+    const toggle = enableVirtualHosting();
+
+    expectBlocked(messages.disableVirtualHosting);
+
+    fireEvent.click(toggle);
+    fireEvent.click(getTestButton());
+
+    await screen.findByRole('button', { name: 'Save' });
+    const [request] = mockServer.getRequests();
+    expect((await request.json()).settings).toStrictEqual({
+      ...gateway.settings,
+      s3Bucket: 'another',
+    });
   });
 });

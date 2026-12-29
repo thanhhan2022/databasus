@@ -11,7 +11,11 @@ import (
 )
 
 type Config struct {
-	EnvMode EnvMode `env:"ENV_MODE,required"`
+	InstallationType     string  `env:"-"`
+	DesktopProfile       string  `env:"-"`
+	ServerAddress        string  `env:"-"`
+	EmbeddedPostgresPort int     `env:"-"`
+	EnvMode              EnvMode `env:"ENV_MODE,required"`
 
 	DatabaseDsn string `env:"DATABASE_DSN"`
 
@@ -39,19 +43,43 @@ type Config struct {
 	// DatabasusURL is the address email links point to.
 	DatabasusURL string `env:"DATABASUS_URL"`
 
-	LogLevel             string `env:"LOG_LEVEL"`
-	LogFileIsEnabled     string `env:"LOG_FILE_IS_ENABLED"`
+	LogLevel         string `env:"LOG_LEVEL"`
+	LogFileIsEnabled string `env:"LOG_FILE_IS_ENABLED"`
+	// IsLogConsoleColored colors the console log for a developer's terminal. Only the local run
+	// sets it, because log collectors and test output would receive the escape codes as text.
+	IsLogConsoleColored  bool   `env:"LOG_CONSOLE_IS_COLORED"`
 	OpenTelemetryURL     string `env:"OPEN_TELEMETRY_URL"`
 	OpenTelemetryHeaders string `env:"OPEN_TELEMETRY_HEADERS"`
 	AppVersion           string `env:"APP_VERSION"            envDefault:"dev"`
 
+	// RecoveryDumpPath and RecoveryMasterKeyPath name a Databasus backup file and the source
+	// installation's master key file for startup recovery. They hold paths, never key material,
+	// and are set together or not at all.
+	RecoveryDumpPath      string `env:"RECOVERY_DUMP_PATH"`
+	RecoveryMasterKeyPath string `env:"RECOVERY_MASTER_KEY_PATH"`
+	// RecoveryMaxArchiveBytes bounds a Databasus backup file uploaded for recovery.
+	RecoveryMaxArchiveBytes int64 `env:"RECOVERY_MAX_ARCHIVE_BYTES" envDefault:"10737418240"`
+
 	// The paths below all live in DataDirectory, the one data volume.
-	DataDirectory         string `env:"-"`
-	DataFolder            string `env:"-"`
+	DataDirectory string `env:"-"`
+	DataFolder    string `env:"-"`
+	// WalQueueFolder is the local WAL queue inside DataFolder, which no local storage may use.
+	WalQueueFolder        string `env:"-"`
 	TempFolder            string `env:"-"`
 	SecretKeyPath         string `env:"-"`
 	TelemetryInstancePath string `env:"-"`
 	LogFilePath           string `env:"-"`
+	// The journal and staged inputs must survive TempFolder cleanup.
+	RecoveryStateDirectory string `env:"-"`
+	// InstanceBackupSpoolFolder holds each encrypted Databasus backup file until every copy is
+	// delivered, apart from TempFolder, so retries survive a restart.
+	InstanceBackupSpoolFolder string `env:"-"`
+}
+
+// IsStartupRecoveryConfigured is true when both recovery paths are set; validation refuses one
+// without the other.
+func (c Config) IsStartupRecoveryConfigured() bool {
+	return c.RecoveryDumpPath != "" && c.RecoveryMasterKeyPath != ""
 }
 
 // IsLogFileEnabled turns the file off only on an explicit false: the file is the forensic copy an

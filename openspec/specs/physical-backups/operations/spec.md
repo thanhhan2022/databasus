@@ -20,9 +20,9 @@ Every operation on physical backups, restore tokens, restore sets, the recovery 
 - **WHEN** a client calls the list of physical backups under `/api/v1/backups/physical/`
 - **THEN** the response is `404` with `code` `not_found`, and it holds no backup
 
-### Requirement: The physical backup list shows backups and WAL ranges with the storage they use
+### Requirement: The physical backup list shows backups and WAL ranges with their copies
 
-Listing the physical backups of a database SHALL return its full backups, its incremental backups and its WAL ranges, newest first, each with its type, its status, its timeline, its positions in the WAL, its size and its times, together with the total storage the database's physical backups use. The list SHALL filter by type, by status and by a time before which the rows were created. A page SHALL hold 50 rows unless the request asks for between 1 and 1000. A request for a database that has no physical backups because it is not a physical PostgreSQL database SHALL get `400` with `code` `invalid_request`.
+Listing the physical backups of a database SHALL return its full backups, its incremental backups and its WAL ranges, newest first, each with its type, its status, its timeline, its positions in the WAL, its size and its times, together with the total storage the database's physical backups use. The total SHALL count every `STORED` copy of a full backup, an incremental backup and a WAL segment under the `backup-usage` rule, and SHALL NOT count `PENDING` and `FAILING` copies. Each row of a completed full or incremental backup SHALL hold its copies, first in the order of the current list and then the copies outside it, each with its status from `physical-backup-copies`: `STORED`, `PENDING` or `FAILING`. The row of a running, failed or cancelled backup SHALL NOT hold copies. A WAL range row SHALL hold one copy entry for each storage of the current list, combined as `physical-backup-wal-ranges` describes. The list SHALL filter by type, by status and by a time before which the rows were created. A page SHALL hold 50 rows unless the request asks for between 1 and 1000. A request for a database that has no physical backups because it is not a physical PostgreSQL database SHALL get `400` with `code` `invalid_request`.
 
 #### Scenario: Listing a database's backups
 
@@ -33,6 +33,26 @@ Listing the physical backups of a database SHALL return its full backups, its in
 
 - **WHEN** a client asks for a page of 1001 rows
 - **THEN** the response is `400` with `code` `invalid_request`
+
+#### Scenario: A backup copied to one of two secondary storages
+
+- **WHEN** the config's list is A, B, C, a full backup is stored in A and B, and its copy in C is still being copied
+- **THEN** the full backup row holds copies in the order A, B, C with the statuses `STORED`, `STORED`, `PENDING`
+
+#### Scenario: A copy outside the list and a failing copy
+
+- **WHEN** the config's list is A, B, a full backup is stored in A, its copy in B is `FAILING`, and its copy in C, which is no longer in the list, is `STORED`
+- **THEN** the full backup row holds copies in the order A, B, C with the statuses `STORED`, `FAILING`, `STORED`
+
+#### Scenario: Running, failed and cancelled backups
+
+- **WHEN** the config's list is A, B, a full backup is being written to A, an earlier full backup failed, and an incremental backup was cancelled
+- **THEN** the rows of the running, failed and cancelled backups hold no copies
+
+#### Scenario: The total storage of a backup stored in two storages
+
+- **WHEN** a database has one full backup of 200 MB, it is stored in A and B, and its copy in C is still `PENDING`
+- **THEN** the total storage in the list response is 400 MB
 
 ### Requirement: A manual start asks the scheduler for a backup
 
@@ -109,7 +129,20 @@ Cancelling a running full or incremental backup SHALL answer `200` with the back
 
 ### Requirement: Deleting removes a backup and the backups built on it
 
-Deleting a full backup SHALL remove it and every incremental backup built on it. Deleting an incremental backup SHALL remove it and every later incremental backup of its chain. A backup that is running SHALL be removed before the response, and its process SHALL stop afterwards. Both SHALL answer `204`. An ID that names no full or incremental backup, the ID of a WAL segment included, SHALL get `404` with `code` `not_found` and SHALL delete nothing. The `physical-backup-wal-ranges` spec holds the scenario for a WAL segment.
+Both full and incremental deletions SHALL satisfy `backup-deletion-protection`. On success, the system SHALL remove the selected backup and all its descendants and return `204`. If a removed backup is running, its row SHALL disappear before the response and its process SHALL stop afterwards.
+
+An ID that names no full or incremental backup, the ID of a WAL segment included, SHALL get `404` with `code` `not_found` and SHALL delete nothing. The `physical-backup-wal-ranges` spec holds the scenario for a WAL segment.
+
+#### Scenario: A manifest is protected
+
+- **WHEN** a member with delete permission requests full backup deletion and `backup-deletion-protection` confirms protection on its manifest
+- **THEN** the request returns 409 and the whole chain stays available
+
+#### Scenario: A protected descendant blocks incremental deletion
+
+- **WHEN** a member with delete permission requests incremental deletion and `backup-deletion-protection` confirms protection on a stored copy of a descendant
+- **THEN** the response is 409 `backup_deletion_blocked`, the entire subtree stays restorable and no file deletion is queued
+- **AND** after release a new request removes only that subtree and returns 204
 
 #### Scenario: Deleting a full backup with incrementals
 
@@ -123,10 +156,10 @@ Deleting a full backup SHALL remove it and every incremental backup built on it.
 
 ### Requirement: A restore token opens one restore set
 
-Issuing a restore token SHALL answer `201` with the token and the time it expires, 15 minutes after it is issued. A token SHALL name either a database with an optional target time, which restores to that time or to the latest restorable moment, or one full or incremental backup, which restores that backup and the backups it is built on without replaying WAL. The token SHALL be refused at issue, and no token issued, when:
+Issuing a restore token SHALL answer `201` with the token, the time it expires, 15 minutes after it is issued, and the PostgreSQL major of the restore set's source cluster. The token SHALL keep that source cluster: its download SHALL build the set only from that cluster, and SHALL be refused when that set can no longer be built. A token SHALL name either a database with an optional target time, which restores to that time or to the latest restorable moment, or one full or incremental backup, which restores that backup and the backups it is built on without replaying WAL. An artifact SHALL enter a restore set only when it is available under the `physical-backup-copies` rule, that is, when it has a stored copy in any storage. The token SHALL be refused at issue, and no token issued, when:
 
 - the database has no completed full backup, or the chosen backup is not completed or misses a backup it is built on: `409` with `code` `no_restorable_backup`;
-- the target time is earlier than the earliest full backup, a WAL gap lies between the full backup and the target, or reaching the target requires archived WAL on a timeline above 1 whose verified history is not published: `409` with `code` `target_time_unreachable`;
+- the target time is earlier than the earliest full backup, a WAL gap lies between the full backup and the target, reaching the target requires crossing a fork point that stops the timeline line, or only former-timeline WAL past a fork point covers the target: `409` with `code` `target_time_unreachable`. The PostgreSQL physical backup failover specification lists when a fork point stops the line, including a timeline above 1 whose verified history is not published;
 - another download or restore stream of the same user is running: `409` with `code` `already_running`;
 - the chosen backup does not exist: `404` with `code` `not_found`;
 - the database is not a physical PostgreSQL database: `400` with `code` `invalid_request`.
@@ -134,7 +167,17 @@ Issuing a restore token SHALL answer `201` with the token and the time it expire
 #### Scenario: Restoring to the latest moment
 
 - **WHEN** a viewer asks for a restore token of a database with a completed full backup and archived WAL after it, without a target time and with the required timeline history published
-- **THEN** the response is `201` with a token and its expiry time
+- **THEN** the response is `201` with a token, its expiry time and the PostgreSQL major of the restore set's source cluster
+
+#### Scenario: Restoring a backup taken before an upgrade
+
+- **WHEN** a viewer asks for a restore token of a backup taken from the database's PostgreSQL 17 source cluster after Databasus adopted an 18 cluster
+- **THEN** the response is `201` and names PostgreSQL major 17
+
+#### Scenario: A new cluster's FULL completes before the download
+
+- **WHEN** a viewer gets a token to the latest moment after Databasus adopted an 18 cluster and before its first FULL completed, the answer names 17, and the 18 FULL completes before the download starts
+- **THEN** the download holds the restore set of the 17 cluster
 
 #### Scenario: A target time behind a WAL gap
 
@@ -151,7 +194,14 @@ Issuing a restore token SHALL answer `201` with the token and the time it expire
 - **WHEN** a user asks for a restore token while a backup download of the same user runs
 - **THEN** the response is `409` with `code` `already_running`
 
-For archive-based restores on a timeline above 1, Databasus SHALL include only WAL whose timeline has verified history published under the current backup storage selection. Without that history, a latest restore SHALL stop at the newest completed backup in the selected chain and SHALL include neither later WAL nor unrelated history files. An explicit target beyond that backup SHALL get `409` with `code` `target_time_unreachable`. Restoring an explicitly selected completed backup SHALL remain independent of separately archived history. Timeline 1 SHALL require no history file.
+#### Scenario: Artifacts split between two storages
+
+- **WHEN** a full backup is stored only in A, the WAL after it is stored only in B, and both storages are in the config's list
+- **THEN** a restore token to the latest moment is issued, and the restore set holds the full backup from A and the WAL from B
+
+Archive-based restores SHALL follow the timeline line defined by the PostgreSQL physical backup failover specification. A restore set SHALL include archived WAL of a timeline above 1 only when that timeline's verified history is published and has a stored copy, and SHALL then include the history of every timeline on the line after the selected FULL's timeline. On a timeline the line leaves, the set SHALL include only the segments that start before the fork point's LSN; when that LSN falls inside a segment and the former timeline's copy of that segment is archived, they end with that copy. On the following timeline the set SHALL start with the segment holding that LSN, the segment whose range contains it. When the set contains WAL, the recovery script SHALL set `recovery_target_timeline` to the newest timeline in the set; a set without WAL SHALL NOT set a target timeline.
+
+When the line stops at a fork point, a latest restore SHALL end at the end of the contiguous WAL on the last timeline the line reaches, or at the chain's newest completed backup when no WAL follows it, and SHALL NOT include WAL of later timelines or history files beyond that timeline. An explicit target beyond that point SHALL get `409` with `code` `target_time_unreachable`. Restoring an explicitly selected completed backup SHALL remain independent of separately archived WAL and history. Timeline 1 SHALL NOT require a history file.
 
 #### Scenario: Latest restore while promoted timeline history is pending
 
@@ -180,6 +230,31 @@ For archive-based restores on a timeline above 1, Databasus SHALL include only W
 
 - **WHEN** a restore on timeline 1 has a completed backup and sufficient contiguous archived WAL
 - **THEN** absence of a timeline history file does not restrict that restore
+
+#### Scenario: Latest restore after a promotion
+
+- **WHEN** a chain's newest completed backup is on timeline 1, the source was promoted to timeline 2, the history of timeline 2 is published and WAL is archived without a gap through the fork point and on timeline 2
+- **THEN** a latest restore token is issued
+- **AND** the downloaded set contains the chain's backups, timeline 1 WAL that ends before the fork point's LSN, the history of timeline 2 and timeline 2 WAL starting with the segment that holds that LSN
+- **AND** the recovery script started from the set writes `recovery_target_timeline` set to 2, and the recovered cluster contains the newest archived rows of timeline 2
+
+#### Scenario: Timeline 1 chain while the promoted timeline's history is pending
+
+- **WHEN** a chain's newest completed backup is on timeline 1, the source was promoted to timeline 2, timeline 2 WAL is archived and the history of timeline 2 is not published yet
+- **THEN** a latest restore token is issued
+- **AND** the downloaded set contains the chain's backups and the contiguous timeline 1 WAL after them, and no timeline 2 WAL or history
+- **AND** an explicit target that only timeline 2 WAL covers gets `409` with `code` `target_time_unreachable`
+
+#### Scenario: A set without WAL
+
+- **WHEN** a completed backup is restored by its identifier
+- **THEN** the recovery script writes no `recovery_target_timeline`
+
+#### Scenario: Incremental backup on a promoted timeline
+
+- **WHEN** a chain has a FULL on timeline 1 and an incremental backup on timeline 2 that extends it, and a target lies after that incremental backup
+- **THEN** the restore set contains the FULL, the incremental backups up to the target, the history of timeline 2 and timeline 2 WAL after the newest included backup
+- **AND** it contains no timeline 1 WAL
 
 ### Requirement: The restore set downloads once with its token
 
@@ -212,16 +287,16 @@ Downloading a restore set SHALL need no session. The restore token SHALL be its 
 
 ### Requirement: The restore set and the recovery script are public but reveal nothing else
 
-The restore set download and the recovery script SHALL be the only physical operations that need no session. The recovery script SHALL be the same for every caller and SHALL hold no address of the instance, no token and no credential. A restore token SHALL NOT appear in the server's request log, which records the path of a request without its query.
+The restore set download and the recovery script SHALL be the only physical operations that need no user authentication under `api-http-server`. The recovery script SHALL be the same for every caller and SHALL hold no address of the instance, no token and no credential. A restore token SHALL NOT appear in the server's request log, which records the path of a request without its query.
 
 #### Scenario: Getting the recovery script
 
-- **WHEN** a client without a session gets the recovery script
+- **WHEN** a client without user credentials gets the recovery script
 - **THEN** the response is `200` with a shell script that takes the restore set URL or path and the output directory as arguments
 
 #### Scenario: The same script for every caller
 
-- **WHEN** a signed-in user issues a restore token and then gets the recovery script, and a client without a session gets it too
+- **WHEN** a signed-in user issues a restore token and then gets the recovery script, and a client without user credentials gets it too
 - **THEN** both responses have the same body, and it contains neither the instance's address nor the issued token
 
 #### Scenario: Downloading leaves no token in the request log
@@ -231,7 +306,7 @@ The restore set download and the recovery script SHALL be the only physical oper
 
 #### Scenario: Listing without a session
 
-- **WHEN** a client without a session lists the physical backups of a database
+- **WHEN** a client with neither a valid session nor a valid personal token lists the physical backups of a database
 - **THEN** the response is `401` with `code` `unauthenticated`
 
 ### Requirement: A database runs one physical backup at a time
@@ -261,7 +336,7 @@ A database SHALL have at most one full or incremental backup recorded as running
 
 ### Requirement: A pending backup request is evaluated without waiting for a full scheduler pass
 
-The backup request job SHALL evaluate each pending backup request with the same decision as a full scheduler pass, whether the request came from a manual start, a WAL slot rebuild or a storage switch. A request the decision accepts SHALL start its backup on the first pass of the backup request job that finds the database free. While the process of an earlier backup of that database is running, no backup SHALL start for the request, and the first pass after that process has ended SHALL apply the decision to it. An incremental request SHALL be cleared when incremental backups are not enabled or the database has no extendable chain, and it SHALL stay pending while a system identifier mismatch is unresolved. The job SHALL act only on databases with a pending request, whose backups are turned on and whose backup config names a storage. A backup that is due only by its schedule SHALL start on the next full scheduler pass, which starts 15 seconds after the previous one ended.
+The backup request job SHALL evaluate each pending backup request with the same decision as a full scheduler pass, wherever the request came from. It may come from a manual start, a WAL slot rebuild, a storage list change that leaves no chain to continue, or the assignment of a non-empty list after the list was cleared while backups were stored. The last two cases reset the physical history before they record a full backup request, so an assignment after clearing records the request even when the stored chain still lies in the assigned storage. Any other storage list change that leaves a chain to continue SHALL NOT record a full backup request. A chain whose FULL started before the latest physical history reset SHALL NOT be extendable. A request the decision accepts SHALL start its backup on the first pass of the backup request job that finds the database free. While the process of an earlier backup of that database is running, no backup SHALL start for the request, and the first pass after that process has ended SHALL apply the decision to it. An incremental request SHALL be cleared when incremental backups are not enabled or the database has no extendable chain, and it SHALL stay pending while a system identifier mismatch is unresolved. The job SHALL act only on databases with a pending request, whose backups are turned on and whose backup config has a non-empty storage list. A backup that is due only by its schedule SHALL start on the next full scheduler pass, which starts 15 seconds after the previous one ended.
 
 #### Scenario: A requested full backup between full scheduler passes
 
@@ -280,8 +355,18 @@ The backup request job SHALL evaluate each pending backup request with the same 
 
 #### Scenario: A full request recorded by a storage switch
 
-- **WHEN** a member switches the storage of a database with backups turned on and only the backup request job runs afterwards
-- **THEN** a full backup in the new storage starts, and it appears in the list
+- **WHEN** a member replaces the storage list A of a database with backups turned on with B, the database's only chain is stored only in A, and only the backup request job runs afterwards
+- **THEN** a full backup in B starts, and it appears in the list
+
+#### Scenario: A storage list change that keeps the chain records no request
+
+- **WHEN** a member removes the secondary storage B from the list A, B of a database with backups turned on, the chain is stored in A, and only the backup request job runs afterwards
+- **THEN** no backup starts, and the WAL stream statistics do not report a full backup as pending
+
+#### Scenario: A full request recorded by an assignment after clearing
+
+- **WHEN** a member assigns storage A to a database whose list was cleared while its chain stayed in A, and only the backup request job runs afterwards
+- **THEN** a full backup in A starts, and no incremental backup continues the old chain
 
 #### Scenario: A full request filed during a running backup
 
@@ -313,14 +398,14 @@ The backup request job SHALL evaluate each pending backup request with the same 
 
 #### Scenario: A request of a database with no storage
 
-- **WHEN** a database has a pending full request and its backup config names no storage, and a pass of the backup request job runs
+- **WHEN** a database has a pending full request and its storage list is empty, and a pass of the backup request job runs
 - **THEN** no backup starts, and the WAL stream statistics still report a full backup as pending
 
 ### Requirement: Script recovery instructions preserve the selected restore settings
 
 For both Host and Docker recovery, the Script method SHALL show a recovery command and startup instructions that consistently use the restore directory and PostgreSQL version selected in the form. A restore directory containing spaces SHALL remain one shell argument. Relative directories SHALL resolve from the execution directory, and absolute directories SHALL remain absolute.
 
-For Host recovery, a supplied PostgreSQL tools directory SHALL apply to both recovery preparation and the displayed PostgreSQL startup command. For Docker recovery, the selected PostgreSQL image SHALL apply to both recovery preparation and the displayed startup command. The displayed container mount SHALL make PostgreSQL serve the cluster prepared in the selected restore directory, including PostgreSQL 18's version-specific data layout. Following these commands on a prepared recovery machine SHALL start the restored cluster without editing the displayed paths, image or arguments.
+For Host recovery, a supplied PostgreSQL tools directory SHALL apply to both recovery preparation and the displayed PostgreSQL startup command. For Docker recovery, the selected PostgreSQL image SHALL apply to both recovery preparation and the displayed startup command. The displayed container mount SHALL make PostgreSQL serve the cluster prepared in the selected restore directory, including the version-specific data layout of PostgreSQL 18 and later. Following these commands on a prepared recovery machine SHALL start the restored cluster without editing the displayed paths, image or arguments.
 
 #### Scenario: Host recovery with a custom directory
 
@@ -333,9 +418,14 @@ For Host recovery, a supplied PostgreSQL tools directory SHALL apply to both rec
 - **THEN** both commands use the selected image, and startup mounts the selected directory without prepending the execution directory
 - **AND** PostgreSQL serves the restored cluster rather than initializing an empty cluster
 
+#### Scenario: Docker recovery of a PostgreSQL 19 cluster
+
+- **WHEN** a user selects Docker recovery for a PostgreSQL 19 database
+- **THEN** the startup command mounts the restore directory at the image's volume root, so that PostgreSQL 19 serves the cluster prepared under its version-specific data directory
+
 ### Requirement: Physical recovery preserves committed schema changes
 
-On PostgreSQL 17 and 18, restoring to the latest available point on one timeline SHALL preserve the committed schema and rows represented by the selected backups and contiguous archived WAL. This SHALL hold both for a FULL followed only by WAL and for a FULL followed by incremental backups and WAL. Changes made after the last completed backup SHALL be recovered from the subsequent WAL. Rolled-back transactional DDL SHALL leave no changes in the recovered schema.
+On PostgreSQL 17, 18 and 19, restoring to the latest available point on one timeline SHALL preserve the committed schema and rows represented by the selected backups and contiguous archived WAL. This SHALL hold both for a FULL followed only by WAL and for a FULL followed by incremental backups and WAL. Changes made after the last completed backup SHALL be recovered from the subsequent WAL. Rolled-back transactional DDL SHALL leave no changes in the recovered schema.
 
 The preserved schema SHALL include created schemas and tables, added and renamed columns, column types and defaults, indexes, constraints, and committed object renames and deletions. A column type conversion that rewrites stored rows SHALL preserve both the converted values and the resulting definition.
 
@@ -361,7 +451,7 @@ The preserved schema SHALL include created schemas and tables, added and renamed
 
 ### Requirement: Physical recovery preserves sequence configuration and usable ID generation
 
-Physical recovery on PostgreSQL 17 and 18 SHALL preserve logged sequences used by `serial`, identity columns and explicit sequence defaults, including objects created after the FULL. It SHALL preserve their column defaults, identity generation mode, column ownership dependencies and sequence type, start, increment, minimum, maximum, cycle and cache settings at the selected recovery point.
+Physical recovery on PostgreSQL 17, 18 and 19 SHALL preserve logged sequences used by `serial`, identity columns and explicit sequence defaults, including objects created after the FULL. It SHALL preserve their column defaults, identity generation mode, column ownership dependencies and sequence type, start, increment, minimum, maximum, cycle and cache settings at the selected recovery point.
 
 Sequence values after recovery SHALL follow native PostgreSQL recovery semantics. Recovery SHALL NOT promise gapless IDs, an exact next value based on the largest restored ID, or transactional rollback of `nextval` and `setval`. For an ascending, noncycling sequence used consistently to generate IDs, with any explicit repositioning moving it forward, new generated IDs SHALL avoid the restored committed IDs and respect the recovered configuration. A forward `setval` represented by the recovered WAL SHALL not be silently lost even when losing it would not immediately cause a duplicate ID.
 
@@ -407,7 +497,7 @@ For a reachable target after the end of the selected base backup on one timeline
 
 ### Requirement: Physical recovery is independent of inherited replication settings
 
-For PostgreSQL 17 and 18, preparing a physical recovery set SHALL prevent inherited source replication settings, competing recovery targets and recovery signal files from overriding the newly selected recovery operation. An explicit target SHALL govern replay to that target; recovery without an explicit target SHALL NOT stop at a stale inherited target. Startup SHALL use the restored data directory and local archived WAL without depending on the former primary's connection settings or archive command. When local authentication files are copied, source-specific data-directory and authentication-file path overrides SHALL NOT prevent the independent target from using them. This SHALL apply to assignments with or without `=` and to locally included configuration regardless of filename extension, including nested `include`, `include_if_exists` and `include_dir` directives. This SHALL also hold when an explicitly selected completed backup ships no additional archived WAL.
+For PostgreSQL 17, 18 and 19, preparing a physical recovery set SHALL prevent inherited source replication settings, competing recovery targets and recovery signal files from overriding the newly selected recovery operation. An explicit target SHALL govern replay to that target; recovery without an explicit target SHALL NOT stop at a stale inherited target. Startup SHALL use the restored data directory and local archived WAL without depending on the former primary's connection settings or archive command. When local authentication files are copied, source-specific data-directory and authentication-file path overrides SHALL NOT prevent the independent target from using them. This SHALL apply to assignments with or without `=` and to locally included configuration regardless of filename extension, including nested `include`, `include_if_exists` and `include_dir` directives. This SHALL also hold when an explicitly selected completed backup ships no additional archived WAL.
 
 If the source keeps configuration outside its data directory, the recovery script SHALL retain its existing diagnostic and operator-controlled configuration preparation. The test environment SHALL supply an independent recovery configuration without weakening the source's access rules or transport security.
 
@@ -465,25 +555,9 @@ Authentication paths SHALL target the prepared local PGDATA for native startup o
 - **THEN** the recovery diagnostic identifies the missing configuration and the required preparation
 - **AND** supplying independent configuration according to that diagnostic allows the restored cluster to start while source access rules and transport security remain unchanged
 
-### Requirement: Cleanup preserves retained recovery points after repeated Patroni switches
-
-On PostgreSQL 17 and 18, physical backup cleanup and storage file deletion SHALL preserve the files, manifests, WAL and timeline histories required by recovery points still protected by retention after repeated Patroni switches. This SHALL include a reachable target on an older timeline as well as a reachable target after a replacement FULL on the newest timeline. Cleanup SHALL NOT make a target between promotion and completion of its replacement FULL reachable.
-
-#### Scenario: Retained old and new targets survive both cleanup stages
-
-- **WHEN** two Patroni switchovers have completed, retention still protects a reachable target before the first switch and another after the newest replacement FULL, and physical cleanup and storage deletion have processed their work
-- **THEN** newly downloaded sets for both targets start independent PostgreSQL clusters with their respective rows, schema definitions and sequence definitions
-- **AND** new generated-ID writes succeed in both recovered clusters
-- **AND** each archive-based set includes the published history required for its own timeline in its FULL's storage
-
-#### Scenario: Cleanup does not hide the promotion recovery gap
-
-- **WHEN** both cleanup stages have run after the replacement FULL and a target between promotion and that FULL's completion still requires replay across timelines
-- **THEN** requesting that target returns `409` with code `target_time_unreachable` and issues no restore token
-
 ### Requirement: Delayed WAL publication does not extend a source timeline's PITR time
 
-An explicit PITR target SHALL require source-time evidence from complete transaction records in the selected timeline's contiguous published WAL, or a completed-backup consistency point. Receipt, claim and upload timestamps SHALL NOT establish source-time reachability. With inclusive recovery, a confirming WAL transaction SHALL be strictly later than the target. Old WAL without source-time evidence SHALL NOT use receipt time as a substitute. Latest recovery and explicit completed-backup recovery SHALL remain available without claiming an unconfirmed explicit target.
+An explicit PITR target SHALL require source-time evidence from complete transaction records in the contiguous published WAL along the selected timeline line, or a completed-backup consistency point. Records in a former-timeline segment that holds or follows the fork point's LSN at which the line leaves that timeline SHALL NOT be evidence. Receipt, claim and upload timestamps SHALL NOT establish source-time reachability. With inclusive recovery, a confirming WAL transaction SHALL be strictly later than the target. Old WAL without source-time evidence SHALL NOT use receipt time as a substitute. Latest recovery and explicit completed-backup recovery SHALL remain available without claiming an unconfirmed explicit target.
 
 User-controlled descriptive payload, including multiline prepared-transaction identifiers, SHALL NOT be interpreted as COMMIT/ABORT records or extend source-time evidence. Genuine transaction completion after PREPARE SHALL remain usable as evidence.
 
@@ -512,9 +586,9 @@ When an explicit target equals the selected completed backup's consistency point
 
 #### Scenario: Old timeline WAL is published after promotion
 
-- **WHEN** old-timeline WAL is published after promotion and its receipt timestamp is later than a requested target in the replacement-FULL gap
-- **THEN** token issuance and download validation refuse that target with `409 target_time_unreachable`, both before and after the replacement FULL completes
-- **AND** a pre-promotion target confirmed by that timeline's archived transactions remains recoverable
+- **WHEN** former-timeline WAL is published after promotion, its receipt timestamp is later than a requested target after the promotion, and the promoted timeline's WAL that would confirm that target is not archived
+- **THEN** token issuance and download validation refuse that target with `409 target_time_unreachable`
+- **AND** a pre-promotion target confirmed by the former timeline's archived transactions up to the fork point remains recoverable
 
 #### Scenario: A final transaction is not a later confirmation
 
@@ -526,3 +600,20 @@ When an explicit target equals the selected completed backup's consistency point
 
 - **WHEN** a valid target token was issued while confirming WAL was available, that WAL is removed, and remaining late-received WAL has insufficient source-time evidence
 - **THEN** downloading with that token returns `409 target_time_unreachable` before archive streaming begins
+
+### Requirement: Cleanup preserves recovery points around repeated Patroni switches
+
+On PostgreSQL 17, 18 and 19, physical backup cleanup and storage file deletion SHALL preserve the files, manifests, WAL and timeline histories required by recovery points still protected by retention after repeated Patroni switches. This SHALL include a reachable target before a switch, a target between a switch and the next completed backup, and a target after that backup.
+
+#### Scenario: Retained targets around switches survive both cleanup stages
+
+- **WHEN** two Patroni switchovers have completed, retention still protects a reachable target before the first switch, a target one minute after the newest switch that lies before the next completed backup on the promoted timeline, and a target after that backup, and physical cleanup and storage deletion have processed their work
+- **THEN** newly downloaded sets for all three targets start independent PostgreSQL clusters with their respective rows, schema definitions and sequence definitions
+- **AND** new generated-ID writes succeed in every recovered cluster
+- **AND** each archive-based set includes the published history of every timeline after its FULL's timeline on its line
+
+#### Scenario: Cleanup keeps the WAL that crosses a switch
+
+- **WHEN** a completed FULL on the former timeline is retained, the promoted timeline's history is published, no backup has completed on the promoted timeline yet, a transaction later than a target after the switch is archived, and both cleanup stages have run
+- **THEN** the WAL of the promoted timeline and its history remain archived
+- **AND** that target receives a restore token, and the recovered cluster contains the rows committed up to it

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -35,7 +36,7 @@ func TestInstanceHealth(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, response.JSON200, string(response.Body))
 		assert.Equal(t, "*", response.HTTPResponse.Header.Get("Access-Control-Allow-Origin"))
-		assert.Len(t, response.JSON200.Checks, 4)
+		assert.Len(t, response.JSON200.Checks, 5)
 		require.Len(t, response.JSON200.Jobs, len(application.jobs))
 
 		names := make([]string, 0, len(response.JSON200.Jobs))
@@ -100,7 +101,7 @@ func TestInstanceHealth(t *testing.T) {
 				require.NotNil(t, response.ApplicationproblemJSON503)
 				assert.Equal(t, apiclient.ProblemCodeInstanceUnhealthy, response.ApplicationproblemJSON503.Code)
 				assert.Equal(t, scenario.failureCode, string(*response.ApplicationproblemJSON503.Checks[0].FailureCode))
-				assert.Len(t, response.ApplicationproblemJSON503.Checks, 4)
+				assert.Len(t, response.ApplicationproblemJSON503.Checks, 5)
 			}
 		})
 	}
@@ -113,7 +114,6 @@ func TestInstanceHealth(t *testing.T) {
 					Version:          "17",
 					BinDir:           t.TempDir(),
 					RequiredCommands: []string{"missing"},
-					IsFatal:          true,
 				},
 			},
 		)
@@ -130,7 +130,9 @@ func TestInstanceHealth(t *testing.T) {
 				failedChecks++
 			}
 		}
-		assert.Equal(t, 3, failedChecks)
+		// The internal database, the client tools and the Databasus backup check, which reads its
+		// incident from the closed database, all fail.
+		assert.Equal(t, 4, failedChecks)
 		assert.NotContains(t, string(response.Body), application.environment.Config.DatabaseDsn)
 
 		version, err := client.GetVersionWithResponse(t.Context())
@@ -174,21 +176,47 @@ func TestInstanceHealth(t *testing.T) {
 }
 
 func TestHealthClientTools(t *testing.T) {
+	for _, command := range []string{"pg_restore", "mysql", "mariadb-dump", "mongorestore"} {
+		t.Run("returns 503 after removing "+command, func(t *testing.T) {
+			application := newTestApp(t)
+			directory := t.TempDir()
+			path := clienttools.GetExecutablePath(directory, command)
+			count := filepath.Join(directory, "calls")
+			toolstub.Write(t, path, toolstub.Spec{CountFile: count, CountRecord: "probe\n"})
+			application.clientToolsChecker = clienttools.NewChecker(
+				[]clienttools.Bundle{{BinDir: directory, RequiredCommands: []string{command}}},
+			)
+			client := newHealthClient(t, application)
+			healthy, err := client.GetInstanceHealthWithResponse(t.Context())
+			require.NoError(t, err)
+			require.NotNil(t, healthy.JSON200)
+			require.NoError(t, os.Remove(path))
+			for range 2 {
+				failed, err := client.GetInstanceHealthWithResponse(t.Context())
+				require.NoError(t, err)
+				require.Equal(t, 503, failed.StatusCode())
+				require.Contains(t, string(failed.Body), "CLIENT_TOOLS")
+				require.Contains(t, string(failed.Body), "TOOLS_UNUSABLE")
+				require.NotContains(t, string(failed.Body), directory)
+			}
+			calls, err := os.ReadFile(count)
+			require.NoError(t, err)
+			require.Equal(t, "probe\n", string(calls))
+		})
+	}
 	for _, scenario := range []struct {
 		name           string
-		isFatal        bool
 		isPresent      bool
 		expectedStatus int
 	}{
-		{"fails when a required client is missing", true, false, 503},
-		{"fails when a required client cannot start", true, true, 503},
-		{"passes when a nonessential client fails", false, true, 200},
+		{"fails when a required client is missing", false, 503},
+		{"fails when a required client cannot start", true, 503},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			application := newTestApp(t)
 			directory := t.TempDir()
 			if scenario.isPresent {
-				toolstub.Write(t, filepath.Join(directory, "tool"), toolstub.Spec{Script: "exit 1"})
+				toolstub.Write(t, filepath.Join(directory, "tool"), toolstub.Spec{ExitCode: 1})
 			}
 			application.clientToolsChecker = clienttools.NewChecker(
 				[]clienttools.Bundle{
@@ -197,7 +225,6 @@ func TestHealthClientTools(t *testing.T) {
 						Version:          "1",
 						BinDir:           directory,
 						RequiredCommands: []string{"tool"},
-						IsFatal:          scenario.isFatal,
 					},
 				},
 			)
@@ -294,7 +321,11 @@ func TestInstanceHealthDiagnostics(t *testing.T) {
 			t.Context(),
 			apiclient.VerificationAgentInput{Name: "private agent"},
 			func(_ context.Context, request *http.Request) error {
-				request.Header.Set("Authorization", "Bearer "+signedUp.JSON201.Token)
+				request.AddCookie(&http.Cookie{
+					Name:  apiclient.SessionCookieName,
+					Value: apiclient.GetSessionToken(t, signedUp.HTTPResponse),
+				})
+
 				return nil
 			},
 		)

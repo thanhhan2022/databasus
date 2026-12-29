@@ -9,12 +9,16 @@
   [![MySQL](https://img.shields.io/badge/MySQL-4479A1?logo=mysql&logoColor=white)](https://www.mysql.com/)
   [![MariaDB](https://img.shields.io/badge/MariaDB-003545?logo=mariadb&logoColor=white)](https://mariadb.org/)
   [![MongoDB](https://img.shields.io/badge/MongoDB-47A248?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
+  [![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
   <br />
   [![Apache 2.0 License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](../../LICENSE)
   [![Docker Pulls](https://img.shields.io/docker/pulls/databasus/databasus?color=brightgreen)](https://hub.docker.com/r/databasus/databasus)
   [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey)](https://github.com/databasus/databasus)
   [![Self Hosted](https://img.shields.io/badge/self--hosted-yes-brightgreen)](https://github.com/databasus/databasus)
   [![Open Source](https://img.shields.io/badge/open%20source-❤️-red)](https://github.com/databasus/databasus)
+  <br />
+  [![Discord](https://img.shields.io/badge/Discord-join%20us-5865F2?logo=discord&logoColor=white)](https://databasus.com/discord)
+  [![Telegram](https://img.shields.io/badge/Telegram-join%20us-26A5E4?logo=telegram&logoColor=white)](https://t.me/databasus_community)
 
   <p>
     <a href="../../README.md">English</a> •
@@ -36,7 +40,33 @@
   <p style="margin-top: 20px; margin-bottom: 20px; font-size: 1.2em;">
     <a href="https://databasus.com/pt/" target="_blank"><strong>🌐 Site do Databasus</strong></a>
   </p>
-  
+
+  <table align="center">
+    <tr>
+      <th align="center">Para servidores</th>
+      <th align="center">Para computadores</th>
+    </tr>
+    <tr>
+      <td align="center">
+        <a href="#opção-1-script-de-instalação-automatizada-recomendado-só-linux"><img src="../installers/script.svg" alt="Script" width="80" height="36"/></a>
+        <a href="#opção-2-um-docker-run-simples"><img src="../installers/docker.svg" alt="Docker" width="88" height="36"/></a>
+        <a href="#opção-3-docker-compose"><img src="../installers/compose.svg" alt="Docker Compose" width="150" height="36"/></a>
+        <a href="#opção-4-kubernetes-com-helm"><img src="../installers/helm.svg" alt="Helm" width="76" height="36"/></a>
+      </td>
+      <td align="center">
+        <a href="https://databasus.com/pt/installation/?os=windows#desktop-download"><img src="../../website/public/images/installation/windows.svg" alt="Windows" title="Windows" width="30" height="30"/></a>
+        <a href="https://databasus.com/pt/installation/?os=ubuntu#desktop-download"><img src="../../website/public/images/installation/ubuntu.svg" alt="Ubuntu" title="Ubuntu" width="30" height="30"/></a>
+        <a href="https://databasus.com/pt/installation/?os=debian#desktop-download"><img src="../../website/public/images/installation/debian.svg" alt="Debian" title="Debian" width="30" height="30"/></a>
+        <a href="https://databasus.com/pt/installation/?os=fedora#desktop-download"><img src="../../website/public/images/installation/fedora.svg" alt="Fedora" title="Fedora" width="30" height="30"/></a>
+        <a href="https://databasus.com/pt/installation/?os=arch#desktop-download"><img src="../../website/public/images/installation/arch.svg" alt="Arch Linux" title="Arch Linux" width="30" height="30"/></a>
+        <a href="https://databasus.com/pt/installation/?os=rocky#desktop-download"><img src="../../website/public/images/installation/rocky.svg" alt="Rocky Linux" title="Rocky Linux" width="30" height="30"/></a>
+        <a href="https://databasus.com/pt/installation/?os=alma#desktop-download"><img src="../../website/public/images/installation/alma.svg" alt="AlmaLinux" title="AlmaLinux" width="30" height="30"/></a>
+        <a href="https://databasus.com/pt/installation/?os=centos#desktop-download"><img src="../../website/public/images/installation/centos.svg" alt="CentOS" title="CentOS" width="30" height="30"/></a>
+        <a href="https://databasus.com/pt/installation/?os=opensuse#desktop-download"><img src="../../website/public/images/installation/opensuse.svg" alt="openSUSE" title="openSUSE" width="30" height="30"/></a>
+      </td>
+    </tr>
+  </table>
+
   <img src="../dashboard-dark.svg" alt="Databasus Dark Dashboard" width="800" style="margin-bottom: 10px;"/>
 
   <img src="../dashboard.svg" alt="Databasus Dashboard" width="800"/>
@@ -52,6 +82,7 @@
   - **Completo**: uma cópia integral e autossuficiente do cluster
   - **Incremental**: guarda apenas o que mudou desde o backup completo anterior, então os backups continuam pequenos e rápidos
   - **Streaming de WAL**: captura continuamente o fluxo de escrita da base, o que permite Point-in-time recovery (PITR). Feito para recuperação de desastres e perda de dados próxima de zero
+  - **Alta disponibilidade (HA)**: suporta mudanças de timeline após a troca do primário em clusters Patroni e CloudNativePG (CNPG) sem lacunas: o WAL e as cadeias incrementais continuam na nova timeline
 - **Lógico**: dump nativo da base no formato binário do próprio motor (comprimido, adequado para restauração em paralelo)
 
 ### 🔄 **Backups agendados**
@@ -79,8 +110,12 @@ O Databasus faz uma restauração de verdade para confirmar que os backups serve
 ### 🗄️ **Vários destinos de armazenamento** <a href="https://databasus.com/pt/storages/">(ver suportados)</a>
 
 - **Armazenamento local**: mantenha os backups no seu VPS ou servidor
-- **Armazenamento na nuvem**: S3, Cloudflare R2, Azure Blob Storage, NAS, FTP, SFTP e outros
+- **Armazenamento na nuvem**: S3, Azure Blob Storage, NAS, FTP, SFTP, Cloudflare R2, Neon Object Storage e outros
+- **Regra 3-2-1-1-0**: suporta três cópias em duas mídias diferentes, uma fora do local, uma imutável (ative o Object Lock no provedor) e zero erros confirmados pela verificação de restauração
 - **Seguro**: todos os dados continuam sob o seu controle
+- **Vários armazenamentos ao mesmo tempo**: cada backup é copiado para todos os armazenamentos do banco de dados. Você não depende de uma única nuvem ou região, e perder um armazenamento não deixa você sem backups
+
+<img src="../databasus-cloud-independence.gif" alt="How backups to several clouds keep Databasus independent of one cloud or region" width="800" loading="lazy"/>
 
 ### 📱 **Notificações** <a href="https://databasus.com/pt/notifiers/">(ver suportados)</a>
 
@@ -94,7 +129,7 @@ O Databasus faz uma restauração de verdade para confirmar que os backups serve
 - **Armazenamento zero-trust**: os backups são criptografados e continuam inúteis para um atacante, então você pode guardá-los com segurança em armazenamentos compartilhados como S3, Azure Blob Storage, etc.
 - **Criptografia de segredos**: qualquer dado sensível é criptografado e nunca fica exposto, nem em logs nem em mensagens de erro
 - **Usuário somente leitura**: por padrão, o Databasus usa um usuário somente leitura para os backups e nunca guarda nada capaz de alterar os seus dados
-- **Autenticação de dois fatores**: o login por senha pode exigir um código de seis dígitos enviado ao e-mail da conta. Entrar pelo Google ou pelo GitHub continua contando com as verificações desses provedores
+- **Autenticação de dois fatores**: o login pode exigir um código enviado por e-mail ou um código de um aplicativo autenticador (TOTP)
 
 ### 👥 **Adequado para equipes** <a href="https://databasus.com/pt/access-management/">(docs)</a>
 
@@ -112,10 +147,13 @@ O Databasus faz uma restauração de verdade para confirmar que os backups serve
 
 ### 💾 **Bases de dados suportadas**
 
-- **PostgreSQL**: 14, 15, 16, 17 e 18 (físico e lógico)
-- **MySQL**: 5.7, 8.0, 8.4, 9 e 26 (apenas lógico)
-- **MariaDB**: 5.5, 10, 11, 12 e 13 (apenas lógico)
-- **MongoDB**: 4.2+, 5, 6, 7, 8 e 9 (apenas lógico)
+- **PostgreSQL**: de 12 a 16 (lógico), de 17 a 19 (lógico e físico)
+- **MySQL**: 5.7, 8.0, 8.4, 9 e 26
+- **MariaDB**: 5.5, 10, 11, 12 e 13
+- **MongoDB**: 4.2+, 5, 6, 7, 8 e 9
+- **SQLite**: 3
+- **PostgreSQL gerenciado**: [Neon](https://databasus.com/pt/faq/neon/) e [Supabase](https://databasus.com/pt/faq/supabase/)
+- **Arquivos e pastas**: se junto ao banco de dados há mais alguma coisa que precisa de backup, como código ou configurações
 
 ### 🐳 **Self-hosted e seguro**
 
@@ -283,11 +321,25 @@ Para criar uma conta sem passar pelo cadastro no navegador, por exemplo a partir
 docker exec -it databasus ./main --create-user --email="ops@example.com" --password="YourSecurePassword123" --role=admin
 ```
 
-`--role` aceita `admin` ou `member`, a senha precisa ter pelo menos 8 caracteres e `--name` define, se quiser, o nome de exibição. Em uma instância que ainda não tem nenhuma conta, a primeira precisa usar `--role=admin` e passa a administrar a instância. Rodar o comando de novo para a mesma conta não altera nada, então um deploy pode executá-lo a cada rollout; para trocar a senha, use `--new-password`.
+`--role` aceita `admin` ou `member`, a senha precisa ter pelo menos 8 caracteres e `--name` define, se quiser, o nome de exibição. Em uma instância que ainda não tem nenhuma conta, a primeira precisa usar `--role=admin` e passa a administrar a instância. Para trocar a senha, use `--new-password`.
 
 ### 💾 Fazer backup do próprio Databasus
 
-Depois de instalar, também é recomendável <a href="https://databasus.com/pt/faq/#backup-databasus">fazer backup do próprio Databasus</a> ou, no mínimo, copiar a chave secreta usada na criptografia (leva 30 segundos). Assim você consegue restaurar a partir dos seus backups criptografados se perder o acesso ao servidor com o Databasus ou se ele for corrompido.
+O Databasus foi feito para continuar recuperável mesmo que o próprio servidor seja perdido ou corrompido. Ele pode fazer backup de si mesmo e ajuda você a guardar a chave em segurança:
+
+<img src="../databasus-self-backup.gif" alt="How Databasus restores itself from its own backup" width="800" loading="lazy"/>
+
+**O Databasus faz backup de si mesmo por padrão.** Uma instalação nova já vem protegida, então você não precisa pensar em como fazer backup do Databasus separadamente.
+
+- **Onde fica:** uma cópia do banco de dados interno é salva nos mesmos armazenamentos dos backups dos seus bancos de dados.
+- **Por que é seguro:** a cópia é criptografada com a chave mestra, então pode ficar junto aos seus outros backups.
+- **Escolher armazenamentos:** para deixar alguns armazenamentos de fora, exclua-os em **Databasus settings → Databasus backups**. Para escolher os armazenamentos você mesmo, desative lá **Back up to every storage**.
+
+**Guarde a chave mestra à parte.** O Databasus pede que você a baixe no primeiro acesso, e ela também fica no arquivo `./databasus-data/secret.key`. Sem ela, não dá para descriptografar nem os backups do Databasus nem os backups das suas bases de dados. Guarde-a como os códigos de recuperação da autenticação em dois fatores: em um lugar seguro e fora do servidor do Databasus.
+
+Prefira um armazenamento remoto a um disco local no mesmo servidor.
+
+Veja [como fazer backup do Databasus e recuperá-lo](https://databasus.com/pt/faq/#backup-databasus).
 
 ---
 
@@ -301,7 +353,19 @@ Antes de cada versão, o Databasus executa verificações automáticas para redu
 - **Testes de restauração** executam ciclos completos de backup e restauração em contêineres reais para cada mecanismo e versão principal compatíveis.
 - **Requisitos de publicação** exigem que testes, builds e verificações de segurança passem. Alertas críticos do CodeQL abertos na análise da versão bloqueiam a publicação.
 
-Auditorias periódicas do Codex Security da OpenAI complementam essas verificações. Relate vulnerabilidades de forma privada seguindo [SECURITY.md](https://github.com/databasus/databasus?tab=security-ov-file#readme); esses relatos têm prioridade.
+Além dessas verificações, o Databasus é auditado periodicamente por pentesters e por ferramentas de segurança com IA. Relate vulnerabilidades de forma privada seguindo [SECURITY.md](https://github.com/databasus/databasus?tab=security-ov-file#readme); esses relatos têm prioridade.
+
+As vulnerabilidades corrigidas são publicadas como advisories, com CVE quando atribuído, na [página Security do repositório](https://github.com/databasus/databasus/security). Os advisories publicados mostram um produto confiável, com manutenção ativa e já testado no uso real. Cada advisory nessa página é uma brecha encontrada e fechada antes que atacantes chegassem a ela. Ferramentas que ninguém audita não têm nada a publicar, o que não significa que não tenham nada a corrigir: ninguém procurou ainda.
+
+### Requisitos do S3 Object Lock
+
+Informe os dias apenas em buckets com Object Lock ativo e sem prazo padrão. O Databasus verifica a proteção irreversível COMPLIANCE de cada versão desde o início do envio. Em branco, valem as regras do bucket e a proteção é verificada na exclusão. Pause os envios e testes e aguarde a conclusão antes de alterar as regras. O prazo explícito pode substituir uma regra criada entre a consulta e a gravação.
+
+Permita consultar as configurações do Object Lock, os prazos de retenção e o status de Legal Hold, definir prazos e listar, ler e excluir versões. Se você não definiu um prazo mínimo no envio, o Databasus pode remover o backup do catálogo mesmo que o S3 negue ou não aceite essas consultas. Um bloqueio oculto pode deixar arquivos no bucket e impedir a restauração em definitivo.
+
+Se você definir um prazo mínimo e o Databasus não puder confirmar que o S3 armazenou o objeto, a gravação falhará e a limpeza ficará pendente. Se deixar o campo vazio e a resposta se perder, o Databasus poderá tentar novamente e concluir o envio. Se a resposta se perder, houver bloqueio ou a exclusão de um arquivo substituível for insegura, remova os arquivos de teste após o prazo.
+
+Antes de atualizar, confira os arquivos e exclusões pendentes no destino atual. Destinos anteriores não podem ser recuperados e versões de outro bucket podem ser excluídas definitivamente. A migração registra o destino atual dos arquivos e das exclusões pendentes sem histórico de endereços.
 
 ---
 
@@ -311,4 +375,7 @@ Este projeto está sob a licença Apache 2.0 - veja o arquivo [LICENSE](../../LI
 
 ## 💬 Comunidade
 
-Entre na nossa grande comunidade de desenvolvedores, DBAs e engenheiros de DevOps no Telegram [@databasus_community](https://t.me/databasus_community).
+Entre na nossa grande comunidade de desenvolvedores, DBAs e engenheiros de DevOps. Converse com a gente no Telegram [@databasus_community](https://t.me/databasus_community) e no [Discord](https://databasus.com/discord).
+
+- [Databasus na wiki oficial do PostgreSQL](https://wiki.postgresql.org/wiki/Ecosystem:Backup#Databasus_-_PostgreSQL_backup_tool)
+- [Databasus no catálogo CNCF Landscape](https://landscape.cncf.io/?item=app-definition-and-development--database--databasus)

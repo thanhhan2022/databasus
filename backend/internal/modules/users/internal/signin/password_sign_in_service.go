@@ -2,15 +2,17 @@ package signin
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 
 	"databasus-backend/internal/lib/apierror"
+	"databasus-backend/internal/lib/httpserver"
 	"databasus-backend/internal/lib/ratelimit"
 	"databasus-backend/internal/modules/users/internal/accounts"
-	"databasus-backend/internal/modules/users/internal/identity"
+	"databasus-backend/internal/modules/users/internal/settings"
 )
 
 const (
@@ -53,22 +55,20 @@ func (s *Service) SignIn(ctx context.Context, request SignInRequest) (SignInOutc
 	}
 
 	if !user.IsActive() {
-		s.logger.WarnContext(ctx, "sign-in refused: the user is deactivated", slog.String("user_id", user.ID.String()))
+		s.logger.WarnContext(ctx, "sign-in refused: the user is deactivated",
+			slog.String("user_id", user.ID.String()),
+			slog.String("client_ip", httpserver.GetClientIP(ctx)),
+		)
 
 		return SignInOutcome{}, ErrUserDeactivated
 	}
 
-	instanceSettings, err := s.settings.GetSettings(ctx)
+	pendingSignIn, isSecondFactorRequired, err := s.startSecondFactor(ctx, user)
 	if err != nil {
 		return SignInOutcome{}, err
 	}
 
-	if instanceSettings.IsTwoFactorAuthRequired {
-		pendingSignIn, err := s.startTwoFactorSignIn(ctx, user)
-		if err != nil {
-			return SignInOutcome{}, err
-		}
-
+	if isSecondFactorRequired {
 		return SignInOutcome{Session: nil, PendingSignIn: &pendingSignIn}, nil
 	}
 
@@ -78,6 +78,45 @@ func (s *Service) SignIn(ctx context.Context, request SignInRequest) (SignInOutc
 	}
 
 	return SignInOutcome{Session: &session, PendingSignIn: nil}, nil
+}
+
+// startSecondFactor chooses the second factor of the account: a connected app under every
+// requirement, then the emailed code or a new app setup as the instance requires. It reports false
+// when the instance requires none.
+func (s *Service) startSecondFactor(
+	ctx context.Context,
+	user accounts.UserRecord,
+) (PendingSignInView, bool, error) {
+	app, hasApp, err := s.authenticator.GetConnectedApp(ctx, user.ID)
+	if err != nil {
+		return PendingSignInView{}, false, err
+	}
+
+	if hasApp {
+		pendingSignIn, err := s.startAuthenticatorCodeSignIn(ctx, user, app.ID)
+
+		return pendingSignIn, true, err
+	}
+
+	requirement, err := s.settings.GetTwoFactorRequirement(ctx)
+	if err != nil {
+		return PendingSignInView{}, false, err
+	}
+
+	switch requirement {
+	case settings.TwoFactorRequirementEmail:
+		pendingSignIn, err := s.startTwoFactorSignIn(ctx, user)
+
+		return pendingSignIn, true, err
+	case settings.TwoFactorRequirementAuthenticatorApp:
+		pendingSignIn, err := s.startAuthenticatorSetupSignIn(ctx, user)
+
+		return pendingSignIn, true, err
+	case settings.TwoFactorRequirementOff:
+		return PendingSignInView{}, false, nil
+	}
+
+	return PendingSignInView{}, false, fmt.Errorf("unknown two-factor requirement %q", requirement)
 }
 
 func (s *Service) verifyPassword(ctx context.Context, request SignInRequest) (accounts.UserRecord, error) {
@@ -94,6 +133,7 @@ func (s *Service) verifyPassword(ctx context.Context, request SignInRequest) (ac
 			"sign-in refused",
 			slog.String("reason", string(refusal.Code)),
 			slog.String("email", request.Email),
+			slog.String("client_ip", httpserver.GetClientIP(ctx)),
 		)
 
 		return accounts.UserRecord{}, refusal
@@ -101,7 +141,10 @@ func (s *Service) verifyPassword(ctx context.Context, request SignInRequest) (ac
 
 	err = bcrypt.CompareHashAndPassword([]byte(*user.HashedPassword), []byte(request.Password))
 	if err != nil {
-		s.logger.WarnContext(ctx, "sign-in refused: incorrect password", slog.String("user_id", user.ID.String()))
+		s.logger.WarnContext(ctx, "sign-in refused: incorrect password",
+			slog.String("user_id", user.ID.String()),
+			slog.String("client_ip", httpserver.GetClientIP(ctx)),
+		)
 
 		return accounts.UserRecord{}, ErrPasswordIncorrect
 	}
@@ -113,8 +156,6 @@ func (s *Service) getPasswordSignInRefusal(user accounts.UserRecord, isFound boo
 	switch {
 	case !isFound:
 		return ErrEmailNotFound
-	case user.Status == identity.StatusInvited:
-		return ErrRegistrationIncomplete
 	case user.HasPassword():
 		return nil
 	}

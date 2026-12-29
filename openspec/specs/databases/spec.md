@@ -7,7 +7,7 @@ Defines the databases of a workspace that Databasus backs up: how a database is 
 
 ### Requirement: A saved database is returned without its secrets
 
-Creating a database SHALL answer `201` with the database as it was saved: its ID, workspace, name, type, settings, notifier IDs, last backup time, last backup error and health status. Reading a database, listing databases, creating, changing and copying one SHALL never return a secret, neither in clear text nor encrypted. The secrets are the connection password, the TLS client key, and the SSH tunnel's password, private key and private key passphrase. Every other setting SHALL be returned as it was saved, the TLS client certificate and root certificate in clear text.
+Creating a database SHALL answer `201` with the database as it was saved: its ID, workspace, name, type, settings, notifier IDs, last backup time, last backup error and health status. Reading a database, listing databases, creating, changing and copying one SHALL never return a secret, neither in clear text nor encrypted. The secrets are the connection password, the TLS client key, and the SSH tunnel's password, private key and private key passphrase. For a SQLite database, the secrets SHALL be the password, the private key and the passphrase of its SSH connection, and the file path SHALL be returned as it was saved. For a Files database, the secrets SHALL be the password, the private key and the passphrase of its SSH connection, and the paths and exclusion patterns SHALL be returned as they were saved, in their order. Every other setting SHALL be returned as it was saved, the TLS client certificate and root certificate in clear text.
 
 #### Scenario: Creating a PostgreSQL database
 
@@ -18,6 +18,21 @@ Creating a database SHALL answer `201` with the database as it was saved: its ID
 
 - **WHEN** a member lists the databases of a workspace that has a MySQL database behind an SSH tunnel with a private key
 - **THEN** the list shows the database with its host, port, user name and tunnel host, and without the password and the private key
+
+#### Scenario: Reading a SQLite database
+
+- **WHEN** a member reads a SQLite database saved with sign-in by a private key with a passphrase
+- **THEN** the response contains the SSH host, port, user name, sign-in method and file path, and contains neither the key nor the passphrase in any form
+
+#### Scenario: Reading a Files database
+
+- **WHEN** a member reads a Files database saved with sign-in by a password, the paths `/srv/app` and `/etc/nginx` and the exclusion patterns `*.log` and `node_modules`
+- **THEN** the response contains the SSH host, port, user name, sign-in method, both paths and both patterns in their saved order, and does not contain the password in any form
+
+#### Scenario: Reading a Files database with key sign-in
+
+- **WHEN** a member reads a Files database saved with sign-in by a private key with a passphrase
+- **THEN** the response contains the sign-in method and the paths, and contains neither the key nor the passphrase in any form
 
 ### Requirement: Changing a database keeps the secrets the request leaves out
 
@@ -134,7 +149,7 @@ Testing unsaved settings SHALL connect with the settings in the request and answ
 
 ### Requirement: Only a user who may change databases sends stored secrets elsewhere
 
-Testing unsaved settings, checking whether a limited user is advisable and creating a limited user SHALL require the right to change the workspace's content. Each of them connects to the host in the request and, with a saved database named, uses that database's stored secrets, unless the request changes the database's resource address as the `secret-handling` spec describes. A viewer SHALL get `403` with `code` `permission_denied` from each of them, and no connection SHALL be attempted.
+Testing unsaved settings, checking whether a limited user is advisable, creating a limited user, and checking and setting the slot WAL limit SHALL require the right to change the workspace's content. Each of them connects to the host in the request and, with a saved database named, uses that database's stored secrets, unless the request changes the database's resource address as the `secret-handling` spec describes. A viewer SHALL get `403` with `code` `permission_denied` from each of them, and no connection SHALL be attempted.
 
 #### Scenario: A viewer points a saved database at another host
 
@@ -156,9 +171,14 @@ Testing unsaved settings, checking whether a limited user is advisable and creat
 - **WHEN** a member of a workspace creates a limited user, names a saved database, and sends another host without the password
 - **THEN** the response is `400` with `code` `invalid_request`, and no connection is made to that host
 
+#### Scenario: A member checks or sets the slot WAL limit at another host
+
+- **WHEN** a member of a workspace checks or sets the slot WAL limit, names a saved database, and sends another host without the password
+- **THEN** the response is `400` with `code` `invalid_request`, and no connection is made to that host
+
 ### Requirement: A limited user can be created for a database
 
-For a logical PostgreSQL, MySQL, MariaDB or MongoDB database, checking SHALL report whether the connecting user has more privileges than a backup needs, and which ones. Creating SHALL add a read-only user with a generated name and password and answer `201` with both. For a physical PostgreSQL database, both SHALL do the same for a replication-only user, and the answer SHALL say whether that user may force a WAL segment switch. The generated password SHALL be returned only in that answer.
+For a logical PostgreSQL, MySQL, MariaDB or MongoDB database, checking SHALL report whether the connecting user has more privileges than a backup needs, and which ones. Creating SHALL add a read-only user with a generated name and password and answer `201` with both. For a physical PostgreSQL database, both SHALL do the same for a replication-only user, and the answer SHALL say whether that user may force a WAL segment switch. The generated password SHALL be returned only in that answer. SQLite and Files databases have no database users, so for them checking SHALL answer `200` with `isAdvisable: false` and an empty `privileges` list, and creating SHALL get `400` with `code` `invalid_request`; neither SHALL connect to the server.
 
 #### Scenario: Creating a read-only user
 
@@ -169,6 +189,16 @@ For a logical PostgreSQL, MySQL, MariaDB or MongoDB database, checking SHALL rep
 
 - **WHEN** the first generated user name already exists on the server
 - **THEN** the backend generates another name, and the response is `201` with the new user
+
+#### Scenario: A limited user for SQLite
+
+- **WHEN** a member checks whether a limited user is advisable for a SQLite database and then tries to create one
+- **THEN** the check answers `200` with `isAdvisable: false` and an empty `privileges` list, creating gets `400` with `code` `invalid_request`, and neither request opens an SSH connection
+
+#### Scenario: A limited user for a Files database
+
+- **WHEN** a member checks whether a limited user is advisable for a Files database and then tries to create one
+- **THEN** the check answers `200` with `isAdvisable: false` and an empty `privileges` list, creating gets `400` with `code` `invalid_request`, and neither request opens an SSH connection
 
 ### Requirement: A database is deleted completely or not at all
 
@@ -289,3 +319,62 @@ An upgrade SHALL keep every database that has a known type and its type's settin
 
 - **WHEN** an instance with a database that has no workspace, no backups and no backup config is upgraded
 - **THEN** the database is gone after the upgrade
+
+### Requirement: MySQL and MariaDB connection settings never act as options on the Databasus host
+
+The host, user name, password and database name of a MySQL or MariaDB database SHALL reach the client tools and the database driver on the Databasus host only as those values, never as an option or a parameter of that software. A value SHALL NOT be able to make Databasus read, create, change or truncate a file on its host.
+
+Every operation that takes MySQL or MariaDB settings from the request SHALL refuse them with `400`, `code` `invalid_request` and the setting named, change nothing and attempt no connection when:
+- the database name starts with `-`;
+- the host, the user name, the password or the database name contains a line break or another control character.
+
+These operations are creating a database, changing a database, testing unsaved settings, checking whether a limited user can be created and creating a limited user.
+
+Any other character SHALL stay allowed. A database name that holds characters such as `?`, `&`, `=` or `/` SHALL be used whole as the name of the database, and a password that holds `@`, `/`, `?` or `:` SHALL be used whole as the password.
+
+A saved database whose values break these rules because they were stored before the rules existed SHALL fail its backup with an error that names the setting, and SHALL NOT create or change any file on the Databasus host.
+
+#### Scenario: A database name that starts with a dash
+
+- **WHEN** a member creates a MySQL database with the database name `--result-file=/tmp/out.sql`
+- **THEN** the response is `400` with `code` `invalid_request` naming the database name, no connection is attempted, the workspace has no new database, and `/tmp/out.sql` does not exist
+
+#### Scenario: A line break in the user name
+
+- **WHEN** a member creates a MariaDB database whose user name contains a line break
+- **THEN** the response is `400` with `code` `invalid_request` naming the user name, no connection is attempted, and the workspace has no new database
+
+#### Scenario: Changing a saved database to a dash-led name
+
+- **WHEN** a member changes the database name of a saved MySQL database to `--tee=/tmp/out.log`
+- **THEN** the response is `400` with `code` `invalid_request` naming the database name, no connection is attempted, and the database keeps its stored name
+
+#### Scenario: Testing unsaved settings with a dash-led database name
+
+- **WHEN** a member tests unsaved MySQL settings whose database name starts with `-`
+- **THEN** the response is `400` with `code` `invalid_request` naming the database name, and no connection is attempted
+
+#### Scenario: Creating a limited user with a line break in the host
+
+- **WHEN** a member creates a limited user for unsaved MariaDB settings whose host contains a line break
+- **THEN** the response is `400` with `code` `invalid_request` naming the host, and no connection is attempted
+
+#### Scenario: A database name carrying driver parameters
+
+- **WHEN** a member tests MySQL settings whose database name is `app?allowAllFiles=true&x` against a reachable server that has no database of that name
+- **THEN** the response reports a failed connection whose reason names the unknown database `app?allowAllFiles=true&x`, so the whole value was used as the name and none of it as a driver parameter
+
+#### Scenario: A password with URL separators
+
+- **WHEN** a member tests MariaDB settings whose password is `p@ss/w?rd:1` against a server that accepts that password
+- **THEN** the response reports a successful connection
+
+#### Scenario: A stored dash-led database name
+
+- **WHEN** a backup starts for a MySQL database saved earlier with the database name `--result-file=/tmp/out.sql`
+- **THEN** the backup fails with an error naming the database name, and `/tmp/out.sql` does not exist
+
+#### Scenario: A stored line break in the user name
+
+- **WHEN** a backup starts for a MariaDB database saved earlier with the user name `x`, a line break and `result-file=/tmp/out.sql`
+- **THEN** the backup fails with an error naming the user name, and `/tmp/out.sql` does not exist

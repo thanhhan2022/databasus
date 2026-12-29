@@ -41,7 +41,8 @@ const database: components['schemas']['Database'] = {
 const config: components['schemas']['BackupConfig'] = {
   cleanup: { pendingFileCount: 0, failedFileCount: 0 },
   databaseId: database.id,
-  storageId: null,
+  storages: [],
+  completedBackupCount: 0,
   isBackupsEnabled: true,
   encryption: 'NONE',
   settings: {
@@ -113,6 +114,7 @@ test.use({
           intervalMinutes: 1,
           failedAttemptsBeforeUnavailable: 3,
           attemptRetentionDays: 7,
+          shouldConfirmEnabling: false,
         },
       }),
       apiResponse({
@@ -124,6 +126,7 @@ test.use({
           isAutomaticVerificationEnabled: false,
           scheduleType: 'AFTER_BACKUP',
           schedule: { type: 'DAILY', timeOfDay: '00:00' },
+          afterBackupKinds: [],
           notificationTriggers: [],
         },
       }),

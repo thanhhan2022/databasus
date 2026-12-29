@@ -10,10 +10,12 @@ import (
 	pgshared "databasus-backend/internal/engines/postgresql/shared"
 	apiclient "databasus-backend/internal/lib/apiclient"
 	containers "databasus-backend/internal/lib/testcontainers"
+	"databasus-backend/internal/lib/testplatform"
 )
 
 //nolint:tparallel // The subtests share one source server.
 func TestPhysicalDatabaseWalSummarization(t *testing.T) {
+	testplatform.Require(t, "internal/modules/databases")
 	t.Parallel()
 
 	incrementalBackupTypes := []apiclient.PhysicalBackupType{
@@ -21,7 +23,7 @@ func TestPhysicalDatabaseWalSummarization(t *testing.T) {
 		apiclient.PhysicalBackupTypeFULLINCREMENTALWALSTREAM,
 	}
 
-	for _, image := range []string{"postgres:17", "postgres:18"} {
+	for _, image := range []string{"postgres:17", "postgres:18", "postgres:19"} {
 		server := containers.StartPhysicalPostgres(t, image, containers.WithoutSummarizer())
 
 		for _, backupType := range incrementalBackupTypes {

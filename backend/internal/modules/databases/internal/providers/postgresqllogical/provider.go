@@ -16,6 +16,7 @@ import (
 const maxPort = 65535
 
 type Deps struct {
+	PrivateTempDir string
 	Repositories   Repositories
 	FieldEncryptor *crypto.FieldEncryptor
 	// Logger receives the records of the SSH tunnels the provider opens.
@@ -23,6 +24,7 @@ type Deps struct {
 }
 
 type Provider struct {
+	privateTempDir string
 	repository     *settingsRepository
 	fieldEncryptor *crypto.FieldEncryptor
 	logger         *slog.Logger
@@ -30,6 +32,7 @@ type Provider struct {
 
 func New(deps Deps) *Provider {
 	return &Provider{
+		privateTempDir: deps.PrivateTempDir,
 		repository:     deps.Repositories.settings,
 		fieldEncryptor: deps.FieldEncryptor,
 		logger:         deps.Logger,
@@ -161,6 +164,15 @@ func (p *Provider) GetTelemetryFacts(settings providers.Settings) (providers.Tel
 	}, nil
 }
 
+func (p *Provider) IsNeonHost(settings providers.Settings) (bool, error) {
+	logicalSettings, err := providers.CastSettings[Settings](settings)
+	if err != nil {
+		return false, err
+	}
+
+	return pgshared.IsNeonHost(logicalSettings.Host), nil
+}
+
 func (p *Provider) GetConnectionSettings(
 	databaseID uuid.UUID,
 	settings providers.Settings,
@@ -187,10 +199,6 @@ func (p *Provider) GetConnectionSettings(
 	}, nil
 }
 
-func (p *Provider) GetVersions(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
-	return p.repository.listVersions(ctx, ids)
-}
-
 func (p *Provider) decryptEngineSettings(settings Settings) (pglogical.Settings, error) {
 	password, err := providers.DecryptSecret(p.fieldEncryptor, settings.Password, "the PostgreSQL password")
 	if err != nil {
@@ -208,13 +216,14 @@ func (p *Provider) decryptEngineSettings(settings Settings) (pglogical.Settings,
 	}
 
 	return pglogical.Settings{
-		Host:      settings.Host,
-		HostAddr:  "",
-		Port:      settings.Port,
-		Username:  settings.Username,
-		Password:  password,
-		Database:  settings.Database,
-		TLS:       tls,
-		SSHTunnel: tunnelSettings,
+		PrivateTempDir: p.privateTempDir,
+		Host:           settings.Host,
+		HostAddr:       "",
+		Port:           settings.Port,
+		Username:       settings.Username,
+		Password:       password,
+		Database:       settings.Database,
+		TLS:            tls,
+		SSHTunnel:      tunnelSettings,
 	}, nil
 }

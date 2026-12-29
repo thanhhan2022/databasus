@@ -43,7 +43,6 @@ export const metadata: Metadata = {
 
 export default function SecurityPage() {
   const encryptionPipeline = `PostgreSQL pg_dump → Compression → Encryption → Cloud Storage`;
-  const disableTwoFactorCommand = `docker exec -it databasus ./main --disable-2fa`;
 
   return (
     <>
@@ -235,36 +234,7 @@ export default function SecurityPage() {
               <h2 id="two-factor-authentication">登录的双因素验证</h2>
 
               <p>
-                仅凭密码就能拿到实例保管的所有数据库凭据、存储密钥和备份，因此管理员可以为密码登录要求第二重验证。启用后，密码正确会把六位验证码发到账号邮箱，只有输入该验证码才算完成登录。验证码在发送十分钟后或五次错误尝试后失效，重新索取会让上一个验证码作废。启用该设置只保护下一次登录，已经打开的会话仍可继续使用。
-              </p>
-
-              <p>
-                该设置只覆盖密码登录。通过 Google 或 GitHub
-                登录仍然直接签发令牌，因为这些服务商有自己的多因素验证；想让第二重验证覆盖所有人的实例，干脆不要配置它们。
-              </p>
-
-              <p>
-                只有实例配置了邮件服务器、并且每个在用的管理员都填了真实邮箱时才能启用，免得有人打开开关把自己关在门外。如果邮件之后无法送达，谁都无法用密码登录，这是故意的：坏掉的邮件服务器不该悄悄把登录退回到单因素。有服务器访问权限的运维可以再把它关掉：
-              </p>
-
-              <div className="relative my-6">
-                <pre className="overflow-x-auto rounded-lg bg-gray-900 p-4 text-sm text-gray-100">
-                  <code>{disableTwoFactorCommand}</code>
-                </pre>
-                <div className="absolute right-2 top-2">
-                  <CopyButton text={disableTwoFactorCommand} />
-                </div>
-              </div>
-
-              <p>
-                命令会说明它改了什么，并把这次改动写入审计日志，于是不再要求验证码的实例能说清原因。它和密码找回一起记录在
-                <a
-                  href="/zh/password#disable-two-factor"
-                  className="text-blue-400 hover:text-blue-600"
-                >
-                  密码页面
-                </a>
-                上。
+                管理员可以要求密码登录使用双因素验证：邮件验证码或身份验证器应用（TOTP）生成的验证码。如果第二重验证无法使用，例如邮件服务器停止工作或手机丢失，可以在服务器控制台关闭这项要求，或重置某个账号的应用，具体方法见<a href="/zh/password#disable-two-factor" className="text-blue-400 hover:text-blue-600">密码页面</a>。
               </p>
 
               <h2 id="security-and-reliability-engineering">
@@ -288,10 +258,6 @@ export default function SecurityPage() {
                 级问题会生成警告。
               </p>
 
-              <p>
-                OpenAI 的 Codex Security 还会定期开展更深入的审计。这些审计有助于发现专项扫描可能遗漏的架构问题，与自动发布检查分开进行。
-              </p>
-
               <h3 id="dependency-management">依赖管理</h3>
 
               <p>
@@ -307,7 +273,7 @@ export default function SecurityPage() {
 
               <p>
                 发布正式版本或开发镜像前，<code>mise run verify-deps</code> 会检查工具、镜像和 GitHub Actions
-                的固定版本。它还会检查相关运行环境的版本是否一致，以及仓库中数据库客户端的哈希值和可执行权限。这些检查只覆盖指定的本地版本声明和文件。包管理器会另行检查锁定的版本及下载软件包的校验和。
+                的固定版本。这些检查只覆盖指定的本地版本声明和文件。包管理器会另行检查锁定的版本及下载软件包的校验和。
               </p>
 
               <p>
@@ -342,6 +308,24 @@ export default function SecurityPage() {
               <p>
                 发布检查还包括 lint、类型检查、浏览器测试、镜像冒烟测试，以及在 amd64 和 arm64
                 上进行的原生构建与测试。只有所有必需任务通过后才会发布，其中也包括上述安全检查。
+              </p>
+
+              <h3 id="audits-and-advisories">审计与已发布的安全公告</h3>
+
+              <p>
+                Databasus 会定期接受渗透测试人员和 AI 安全工具更深入的审计。这些审计有助于发现专项扫描可能遗漏的架构问题，与自动发布检查分开进行。
+              </p>
+
+              <p>
+                已修复的漏洞会以安全公告的形式发布在
+                <a
+                  href="https://github.com/databasus/databasus/security"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  仓库的 Security 页面
+                </a>
+                ，已分配 CVE 的会附上编号。已发布的安全公告说明这个产品可靠、有人持续维护，并且经受过真实使用的考验。那个页面上的每一条公告，都是在攻击者发现之前就已找到并修复的漏洞。从未经过审计的工具没有什么可公布的，但这并不代表它们没有需要修复的问题，只是还没有人去找。
               </p>
 
               <h3 id="reporting-a-vulnerability">报告漏洞</h3>

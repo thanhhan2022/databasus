@@ -16,6 +16,8 @@ import type {
 import { LogicalBackupsComponent } from '@/pages/databases/logical-backups/ui/LogicalBackupsComponent';
 import { verificationRunsApi } from '@/pages/databases/verification/api/verificationRunsApi';
 import { API_BASE_PATH } from '@/shared/api';
+import { en } from '@/shared/i18n/locales/en';
+import { ru } from '@/shared/i18n/locales/ru';
 import { advanceClockUntil } from '@/shared/lib/test/advanceClockUntil';
 import { advanceFakeClock } from '@/shared/lib/test/advanceFakeClock';
 import { waitForCondition } from '@/shared/lib/test/conditionWait';
@@ -42,7 +44,13 @@ const backupConfigOfDatabase: BackupConfig = {
   cleanup: { pendingFileCount: 0, failedFileCount: 0 },
   databaseId: backedUpDatabase.id,
   isBackupsEnabled: true,
-  storageId: 'storage-id',
+  storages: [
+    {
+      storageId: 'storage-id',
+      sync: { storedBackupCount: 0, pendingBackupCount: 0, failingBackupCount: 0 },
+    },
+  ],
+  completedBackupCount: 0,
   encryption: 'NONE',
   settings: {
     type: 'LOGICAL',
@@ -63,10 +71,22 @@ const backupConfigOfDatabase: BackupConfig = {
   },
 };
 
+const listStoragesOfWorkspace = () =>
+  mockApi.get('/storages', 200, {
+    items: [
+      {
+        id: 'storage-id',
+        workspaceId: backedUpDatabase.workspaceId,
+        name: 'Archive',
+        settings: { type: 'LOCAL' },
+      },
+    ],
+  });
+
 const buildBackup = (id: string, status: LogicalBackup['status']): LogicalBackup => ({
   id,
   databaseId: backedUpDatabase.id,
-  storageId: 'storage-id',
+  copies: [{ storageId: 'storage-id', status: 'STORED' }],
   status,
   sizeMb: 12,
   rawDatabaseSizeMb: 40,
@@ -121,6 +141,7 @@ describe('LogicalBackupsComponent', () => {
     const requestedCursors: (string | null)[] = [];
     mockServer.use(
       mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
       http.get(`*${API_BASE_PATH}/logical-backups`, ({ request }) => {
         const cursor = new URL(request.url).searchParams.get('after');
         requestedCursors.push(cursor);
@@ -150,11 +171,149 @@ describe('LogicalBackupsComponent', () => {
     expect(requestedCursors.filter((cursor) => cursor !== null)).toEqual(['first-page-cursor']);
   });
 
+  it('marks the copies of each backup per storage of the list and names them in words', async () => {
+    const listedStorages = [
+      { id: 'storage-id', name: 'Archive' },
+      { id: 'offsite-id', name: 'Offsite' },
+      { id: 'cold-id', name: 'Cold' },
+    ];
+    mockServer.use(
+      mockApi.get('/backup-configs/{databaseId}', 200, {
+        ...backupConfigOfDatabase,
+        storages: listedStorages.map((storage) => ({
+          storageId: storage.id,
+          sync: { storedBackupCount: 0, pendingBackupCount: 0, failingBackupCount: 0 },
+        })),
+      }),
+      mockApi.get('/storages', 200, {
+        items: listedStorages.map((storage) => ({
+          ...storage,
+          workspaceId: backedUpDatabase.workspaceId,
+          settings: { type: 'LOCAL' as const },
+        })),
+      }),
+      mockBackupPages(
+        [
+          {
+            totalUsageMb: 24,
+            items: [
+              {
+                ...buildBackup('running-backup', 'IN_PROGRESS'),
+                copies: [{ storageId: 'storage-id', status: 'PENDING' }],
+              },
+              {
+                ...buildBackup('completed-backup', 'COMPLETED'),
+                copies: [
+                  { storageId: 'storage-id', status: 'STORED' },
+                  { storageId: 'offsite-id', status: 'FAILING' },
+                  { storageId: 'cold-id', status: 'PENDING' },
+                ],
+              },
+              { ...buildBackup('failed-backup', 'FAILED'), copies: [] },
+            ],
+          },
+        ],
+        [],
+      ),
+    );
+    renderBackupList();
+
+    // The table and the cards both render every row.
+    await waitFor(() =>
+      expect(screen.getAllByRole('img', { name: 'Stored in Archive' })).toHaveLength(2),
+    );
+    expect(
+      screen.getAllByRole('img', { name: 'Copying to Offsite fails and is retried' }),
+    ).toHaveLength(2);
+    expect(screen.getAllByRole('img', { name: 'Waiting to be copied to Cold' })).toHaveLength(2);
+    expect(screen.getAllByRole('img', { name: /Archive|Offsite|Cold/ })).toHaveLength(6);
+  });
+
+  it('shows only the status of a backup when the list has one storage', async () => {
+    mockServer.use(
+      mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
+      mockBackupPages(
+        [
+          {
+            totalUsageMb: 12,
+            items: [
+              {
+                ...buildBackup('completed-backup', 'COMPLETED'),
+                copies: [{ storageId: 'storage-id', status: 'STORED' }],
+              },
+            ],
+          },
+        ],
+        [],
+      ),
+    );
+    renderBackupList();
+
+    await waitFor(() => expect(screen.getAllByText('Successful')).toHaveLength(2));
+    expect(screen.queryAllByRole('img', { name: /^Stored in / })).toHaveLength(0);
+  });
+
+  it('fills the mark of a storage when the poll answers that its copy is stored', async () => {
+    const listedStorages = [
+      { id: 'storage-id', name: 'Archive' },
+      { id: 'offsite-id', name: 'Offsite' },
+    ];
+    let isOffsiteCopyStored = false;
+    mockServer.use(
+      mockApi.get('/backup-configs/{databaseId}', 200, {
+        ...backupConfigOfDatabase,
+        storages: listedStorages.map((storage) => ({
+          storageId: storage.id,
+          sync: { storedBackupCount: 0, pendingBackupCount: 0, failingBackupCount: 0 },
+        })),
+      }),
+      mockApi.get('/storages', 200, {
+        items: listedStorages.map((storage) => ({
+          ...storage,
+          workspaceId: backedUpDatabase.workspaceId,
+          settings: { type: 'LOCAL' as const },
+        })),
+      }),
+      http.get(`*${API_BASE_PATH}/logical-backups`, () =>
+        HttpResponse.json<LogicalBackupPage>({
+          totalUsageMb: 12,
+          items: [
+            {
+              ...buildBackup('completed-backup', 'COMPLETED'),
+              copies: [
+                { storageId: 'storage-id', status: 'STORED' },
+                { storageId: 'offsite-id', status: isOffsiteCopyStored ? 'STORED' : 'PENDING' },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    vi.useFakeTimers();
+    renderBackupList();
+    await waitForCondition(() =>
+      expect(screen.getAllByRole('img', { name: 'Waiting to be copied to Offsite' })).toHaveLength(
+        2,
+      ),
+    );
+
+    isOffsiteCopyStored = true;
+    await advanceClockUntil(() =>
+      expect(screen.getAllByRole('img', { name: 'Stored in Offsite' })).toHaveLength(2),
+    );
+
+    expect(screen.queryAllByRole('img', { name: 'Waiting to be copied to Offsite' })).toHaveLength(
+      0,
+    );
+  });
+
   it('refreshes the first page and keeps the scrolled tail when the poll answers', async () => {
     const requestedCursors: (string | null)[] = [];
     let hasBackupCompleted = false;
     mockServer.use(
       mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
       http.get(`*${API_BASE_PATH}/logical-backups`, ({ request }) => {
         const cursor = new URL(request.url).searchParams.get('after');
         requestedCursors.push(cursor);
@@ -195,6 +354,7 @@ describe('LogicalBackupsComponent', () => {
     const startedDatabaseIds: unknown[] = [];
     mockServer.use(
       mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
       mockBackupPages([{ totalUsageMb: 0, items: [] }], []),
       http.post(`*${API_BASE_PATH}/logical-backups`, async ({ request }) => {
         startedDatabaseIds.push(((await request.json()) as { databaseId: string }).databaseId);
@@ -221,6 +381,7 @@ describe('LogicalBackupsComponent', () => {
 
     mockServer.use(
       mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
       mockBackupPages(
         [{ totalUsageMb: 0, items: [buildBackup('completed-backup', 'COMPLETED')] }],
         [],
@@ -250,6 +411,7 @@ describe('LogicalBackupsComponent', () => {
     async (code, text) => {
       mockServer.use(
         mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+        listStoragesOfWorkspace(),
         mockBackupPages(
           [{ totalUsageMb: 0, items: [buildBackup('completed-backup', 'COMPLETED')] }],
           [],
@@ -289,6 +451,7 @@ describe('LogicalBackupsComponent failures', () => {
     let listRequests = 0;
     mockServer.use(
       mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
       http.get(`*${API_BASE_PATH}/logical-backups`, () =>
         ++listRequests === 1
           ? HttpResponse.json<LogicalBackupPage>({
@@ -317,6 +480,7 @@ describe('LogicalBackupsComponent failures', () => {
     let isListFailing = true;
     mockServer.use(
       mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
       http.get(`*${API_BASE_PATH}/logical-backups`, () =>
         isListFailing
           ? failedResponse()
@@ -353,6 +517,7 @@ describe('LogicalBackupsComponent failures', () => {
           ? failedResponse()
           : HttpResponse.json({ ...backupConfigOfDatabase, isBackupsEnabled: false }),
       ),
+      listStoragesOfWorkspace(),
       mockBackupPages([{ totalUsageMb: 0, items: [] }], []),
     );
     renderBackupList();
@@ -382,6 +547,7 @@ describe('LogicalBackupsComponent failures', () => {
       let isBackupListed = true;
       mockServer.use(
         mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+        listStoragesOfWorkspace(),
         http.get(`*${API_BASE_PATH}/logical-backups`, () =>
           HttpResponse.json<LogicalBackupPage>({
             totalUsageMb: 0,
@@ -449,6 +615,7 @@ describe('LogicalBackupsComponent failures', () => {
       body: {
         id: 'verification-id',
         databaseId: backedUpDatabase.id,
+        method: 'LOGICAL' as const,
         backupId: 'completed-backup',
         trigger: 'MANUAL',
         status: 'COMPLETED',
@@ -459,6 +626,7 @@ describe('LogicalBackupsComponent failures', () => {
     const onNavigateToVerifications = vi.fn();
     mockServer.use(
       mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
       mockBackupPages(
         [{ totalUsageMb: 0, items: [buildBackup('completed-backup', 'COMPLETED')] }],
         [],
@@ -491,6 +659,7 @@ describe('LogicalBackupsComponent failures', () => {
       vi.stubGlobal('alert', showAlert);
       mockServer.use(
         mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+        listStoragesOfWorkspace(),
         mockBackupPages([{ totalUsageMb: 0, items: [buildBackup('listed-backup', status)] }], []),
       );
       renderBackupList();
@@ -514,44 +683,52 @@ describe('LogicalBackupsComponent failures', () => {
       expect(await screen.findAllByText('Canceled')).toHaveLength(2);
     });
 
-    it('removes the row through the reload after a confirmed delete', async () => {
-      let listRequests = 0;
-      mockServer.use(
-        mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
-        http.get(`*${API_BASE_PATH}/logical-backups`, () => {
-          listRequests += 1;
+    it.each([
+      { status: 'COMPLETED', label: 'Successful' },
+      { status: 'FAILED', label: 'Failed' },
+      { status: 'CANCELED', label: 'Canceled' },
+    ] as const)(
+      'removes the row through the reload after a confirmed delete of a $status backup',
+      async ({ status, label }) => {
+        let listRequests = 0;
+        mockServer.use(
+          mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+          listStoragesOfWorkspace(),
+          http.get(`*${API_BASE_PATH}/logical-backups`, () => {
+            listRequests += 1;
 
-          if (listRequests === 1) {
-            return HttpResponse.json<LogicalBackupPage>({
-              totalUsageMb: 0,
-              items: [buildBackup('listed-backup', 'COMPLETED')],
-            });
-          }
+            if (listRequests === 1) {
+              return HttpResponse.json<LogicalBackupPage>({
+                totalUsageMb: 0,
+                items: [buildBackup('listed-backup', status)],
+              });
+            }
 
-          // A held poll keeps later polls off, so only the reload can change the list.
-          return listRequests === 2
-            ? createPendingApiResponse().response
-            : HttpResponse.json<LogicalBackupPage>({ totalUsageMb: 0, items: [] });
-        }),
-        http.delete(
-          `*${API_BASE_PATH}/logical-backups/:backupId`,
-          () => new HttpResponse(null, { status: 204 }),
-        ),
-      );
-      vi.useFakeTimers();
-      renderBackupList();
-      await waitForCondition(() => screen.getAllByText('Successful'));
-      await advanceClockUntil(() => expect(listRequests).toBe(2));
+            // A held poll keeps later polls off, so only the reload can change the list.
+            return listRequests === 2
+              ? createPendingApiResponse().response
+              : HttpResponse.json<LogicalBackupPage>({ totalUsageMb: 0, items: [] });
+          }),
+          http.delete(
+            `*${API_BASE_PATH}/logical-backups/:backupId`,
+            () => new HttpResponse(null, { status: 204 }),
+          ),
+        );
+        vi.useFakeTimers();
+        renderBackupList();
+        await waitForCondition(() => screen.getAllByText(label));
+        await advanceClockUntil(() => expect(listRequests).toBe(2));
 
-      fireEvent.click(screen.getAllByRole('button', { name: 'Delete backup' })[0]);
-      await waitForCondition(() => screen.getByRole('button', { name: 'Delete' }));
-      fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+        fireEvent.click(screen.getAllByRole('button', { name: 'Delete backup' })[0]);
+        await waitForCondition(() => screen.getByRole('button', { name: 'Delete' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
 
-      await waitForCondition(() => screen.getAllByText('No backups yet'));
+        await waitForCondition(() => screen.getAllByText('No backups yet'));
 
-      expect(screen.queryByText('Successful')).toBeNull();
-      expect(listRequests).toBeGreaterThanOrEqual(3);
-    });
+        expect(screen.queryByText(label)).toBeNull();
+        expect(listRequests).toBeGreaterThanOrEqual(3);
+      },
+    );
 
     it('shows no message and keeps the row when refreshes fail after a successful cancel', async () => {
       const showAlert = vi.fn();
@@ -560,6 +737,7 @@ describe('LogicalBackupsComponent failures', () => {
       let listRequests = 0;
       mockServer.use(
         mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+        listStoragesOfWorkspace(),
         http.get(`*${API_BASE_PATH}/logical-backups`, () =>
           ++listRequests === 1
             ? HttpResponse.json<LogicalBackupPage>({
@@ -617,18 +795,25 @@ describe('LogicalBackupsComponent failures', () => {
       expect(showAlert).not.toHaveBeenCalled();
     });
 
-    it('shows a refused delete once without an alert', async () => {
-      const showAlert = await renderListedBackup('COMPLETED');
-      mockServer.use(
-        mockApi.delete('/logical-backups/{backupId}', 403, buildProblem('permission_denied', 403)),
-      );
+    it.each([
+      [403, 'permission_denied', refusal],
+      [409, 'backup_deletion_blocked', en.errors.backupDeletionBlocked],
+    ] as const)(
+      'with %i shows a refused delete once without an alert',
+      async (status, code, message) => {
+        const showAlert = await renderListedBackup('COMPLETED');
+        mockServer.use(
+          mockApi.delete('/logical-backups/{backupId}', status, buildProblem(code, status)),
+        );
 
-      fireEvent.click(screen.getAllByRole('button', { name: 'Delete backup' })[0]);
-      fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+        fireEvent.click(screen.getAllByRole('button', { name: 'Delete backup' })[0]);
+        fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
 
-      expect(await screen.findAllByText(refusal)).toHaveLength(1);
-      expect(showAlert).not.toHaveBeenCalled();
-    });
+        expect(await screen.findAllByText(message)).toHaveLength(1);
+        expect(screen.getAllByRole('button', { name: 'Delete backup' }).length).toBeGreaterThan(0);
+        expect(showAlert).not.toHaveBeenCalled();
+      },
+    );
 
     it('shows a refused download once without an alert', async () => {
       const showAlert = await renderListedBackup('COMPLETED');
@@ -725,6 +910,7 @@ describe('LogicalBackupsComponent failures', () => {
     let isNextPageFailing = true;
     mockServer.use(
       mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
       http.get(`*${API_BASE_PATH}/logical-backups`, ({ request }) => {
         const cursor = new URL(request.url).searchParams.get('after');
         requestedCursors.push(cursor);
@@ -787,6 +973,7 @@ describe('LogicalBackupsComponent row actions', () => {
   const declareListedBackups = (listedBackups: LogicalBackup[]) =>
     mockServer.use(
       mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
       mockApi.get('/logical-backups', 200, { totalUsageMb: 0, items: listedBackups }),
     );
 
@@ -796,6 +983,7 @@ describe('LogicalBackupsComponent row actions', () => {
   const startedVerification = {
     id: 'verification-id',
     databaseId: backedUpDatabase.id,
+    method: 'LOGICAL' as const,
     backupId: 'completed-backup',
     trigger: 'MANUAL' as const,
     status: 'PENDING' as const,
@@ -810,8 +998,8 @@ describe('LogicalBackupsComponent row actions', () => {
       label: 'Successful',
       offeredActions: ['delete', 'verify', 'restore', 'download'],
     },
-    { status: 'FAILED', label: 'Failed', offeredActions: [] },
-    { status: 'CANCELED', label: 'Canceled', offeredActions: [] },
+    { status: 'FAILED', label: 'Failed', offeredActions: ['delete'] },
+    { status: 'CANCELED', label: 'Canceled', offeredActions: ['delete'] },
   ] as const)(
     'offers exactly the actions of the status with a $status backup',
     async ({ status, label, offeredActions }) => {
@@ -824,15 +1012,85 @@ describe('LogicalBackupsComponent row actions', () => {
     },
   );
 
+  it('offers the download with the steps to put the file back and no restore with a SQLite backup', async () => {
+    declareListedBackups([buildBackup('completed-backup', 'COMPLETED')]);
+    renderScreen(
+      <LogicalBackupsComponent
+        database={{
+          ...backedUpDatabase,
+          settings: createDefaultDatabaseSettings(DatabaseType.SQLITE),
+        }}
+        isCanManageDBs
+      />,
+    );
+
+    await screen.findAllByText('Successful');
+
+    expect(screen.queryAllByRole('button', { name: ROW_ACTION_NAMES.restore })).toHaveLength(0);
+    expect(
+      screen.getAllByRole('button', {
+        name: en.backups.logical.list.actions.download.sqlite,
+      }),
+    ).toHaveLength(2);
+  });
+
+  it.each([
+    { locale: 'en', downloadName: en.backups.logical.list.actions.download.files },
+    { locale: 'ru', downloadName: ru.backups.logical.list.actions.download.files },
+  ] as const)(
+    'offers the download of the archive and no restore with a Files backup in $locale',
+    async ({ locale, downloadName }) => {
+      declareListedBackups([buildBackup('completed-backup', 'COMPLETED')]);
+      renderScreen(
+        <LogicalBackupsComponent
+          database={{
+            ...backedUpDatabase,
+            settings: createDefaultDatabaseSettings(DatabaseType.FILES),
+          }}
+          isCanManageDBs
+        />,
+        { locale },
+      );
+
+      const [downloadButton] = await screen.findAllByRole('button', { name: downloadName });
+
+      const shownTooltip = downloadButton.getAttribute('aria-label') ?? '';
+      for (const requiredFact of ['.tar.gz', 'Windows 11', 'macOS', 'tar -xzf', 'root']) {
+        expect(shownTooltip).toContain(requiredFact);
+      }
+      expect(screen.queryAllByRole('button', { name: ROW_ACTION_NAMES.restore })).toHaveLength(0);
+      expect(
+        screen.queryAllByRole('button', { name: ru.backups.logical.list.actions.restore }),
+      ).toHaveLength(0);
+    },
+  );
+
+  it('calls the size of a Files backup its raw size rather than the database size', async () => {
+    declareListedBackups([buildBackup('completed-backup', 'COMPLETED')]);
+    renderScreen(
+      <LogicalBackupsComponent
+        database={{
+          ...backedUpDatabase,
+          settings: createDefaultDatabaseSettings(DatabaseType.FILES),
+        }}
+        isCanManageDBs
+      />,
+    );
+
+    expect((await screen.findAllByText('40 MB raw')).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/\(DB size\)$/)).toBeNull();
+  });
+
   // The server lets a viewer start a backup (logical_backup_access_test.go), unlike a physical one.
   it('offers the backup start, restore and download and no cancel, delete or verify with a viewer role', async () => {
     declareListedBackups([
       buildBackup('completed-backup', 'COMPLETED'),
       buildBackup('running-backup', 'IN_PROGRESS'),
+      buildBackup('failed-backup', 'FAILED'),
     ]);
     renderBackupList(false);
 
-    await screen.findAllByText('In progress');
+    await screen.findAllByText('Failed');
 
     expect(getOfferedRowActions()).toEqual(['restore', 'download']);
     expect(getStartButton().disabled).toBe(false);
@@ -1003,6 +1261,7 @@ describe('LogicalBackupsComponent usage', () => {
     const backupRows = [buildBackup('backup-id', 'COMPLETED')];
     mockServer.use(
       mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
       http.get('*/api/v1/logical-backups', () =>
         HttpResponse.json<LogicalBackupPage>({ items: backupRows, totalUsageMb }),
       ),
@@ -1035,6 +1294,7 @@ describe('LogicalBackupsComponent usage', () => {
     let requestCount = 0;
     mockServer.use(
       mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
       http.get('*/api/v1/logical-backups', () => {
         requestCount++;
 
@@ -1097,6 +1357,7 @@ describe('LogicalBackupsComponent usage', () => {
     let requestCount = 0;
     mockServer.use(
       mockApi.get('/backup-configs/{databaseId}', 200, backupConfigOfDatabase),
+      listStoragesOfWorkspace(),
       http.get('*/api/v1/logical-backups', () => {
         requestCount++;
         return HttpResponse.json(buildProblem('permission_denied', 403), { status: 403 });

@@ -52,8 +52,10 @@ export const TRANSLATED_PATHS = [
   "faq",
   "faq/localhost",
   "faq/supabase",
+  "faq/neon",
   "storages",
   "storages/cloudflare-r2",
+  "storages/neon-object-storage",
   "notifiers",
   "notifiers/slack",
   "notifiers/teams",
@@ -64,6 +66,7 @@ export const TRANSLATED_PATHS = [
   "databasus-vs-wal-g",
   "mysql-backup",
   "mongodb-backup",
+  "sqlite-backup",
   "how-to-recover-without-databasus",
   "restore-verification",
 ] as const;

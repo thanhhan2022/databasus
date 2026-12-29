@@ -16,6 +16,7 @@ import {
   createDefaultDatabaseSettings,
   databaseApi,
 } from '@/entities/databases';
+import { StorageType, getStorageLogoFromType } from '@/entities/storages';
 // @vitest-environment happy-dom
 import { DatabaseConfigComponent } from '@/pages/databases/settings/ui/DatabaseConfigComponent';
 import { API_BASE_PATH, type ApiComponents } from '@/shared/api';
@@ -23,8 +24,6 @@ import { activateSession, invalidateSession } from '@/shared/auth';
 import { useLocale } from '@/shared/i18n';
 import { DICTIONARIES } from '@/shared/i18n/dictionaries';
 import { waitForCondition } from '@/shared/lib/test/conditionWait';
-import { finishApiResponse } from '@/shared/lib/test/finishApiResponse';
-import { finishCancelledApiResponse } from '@/shared/lib/test/finishCancelledApiResponse';
 import { buildProblem, mockApi, setUpMockApi } from '@/shared/lib/test/mockApi';
 import { createPendingApiResponse } from '@/shared/lib/test/pendingApiResponse';
 import { releaseAndSettle } from '@/shared/lib/test/releaseAndSettle';
@@ -504,8 +503,8 @@ describe('DatabaseConfigComponent', () => {
       });
       await testAndSaveConnection(sentUpdates);
 
-      expect(sentTests[0].settings.sshTunnel).toEqual(replacedTunnel);
-      expect(sentUpdates[0].settings.sshTunnel).toEqual(replacedTunnel);
+      expect(sentTests[0].settings).toHaveProperty('sshTunnel', replacedTunnel);
+      expect(sentUpdates[0].settings).toHaveProperty('sshTunnel', replacedTunnel);
     });
 
     it('sends the key and passphrase without the typed password when key authentication replaces a password tunnel', async () => {
@@ -528,8 +527,8 @@ describe('DatabaseConfigComponent', () => {
       enterSshKey();
       await testAndSaveConnection(sentUpdates);
 
-      expect(sentTests[0].settings.sshTunnel).toEqual(keyTunnel);
-      expect(sentUpdates[0].settings.sshTunnel).toEqual(keyTunnel);
+      expect(sentTests[0].settings).toHaveProperty('sshTunnel', keyTunnel);
+      expect(sentUpdates[0].settings).toHaveProperty('sshTunnel', keyTunnel);
     });
 
     it('fills the fields from an imported connection string and asks for a new test', async () => {
@@ -1046,7 +1045,7 @@ describe('DatabaseConfigComponent', () => {
     ];
 
     const renderHeldSave = (handlers: RequestHandler[]) => {
-      activateSession({ token: 'first-token', userId: 'first-user' });
+      activateSession({ userId: 'first-user' });
       const onDatabaseChanged = vi.fn();
       const renderConfig = (database: Database) => (
         <DatabaseConfigComponent
@@ -1145,7 +1144,7 @@ describe('DatabaseConfigComponent', () => {
     );
 
     it('ignores a save answer after the session changed', async () => {
-      activateSession({ token: 'first-token', userId: 'first-user' });
+      activateSession({ userId: 'first-user' });
       const updateCall = vi.spyOn(databaseApi, 'updateDatabase');
       const update = mockApi.delayed({
         method: 'put',
@@ -1207,7 +1206,8 @@ describe('DatabaseConfigComponent backup configuration', () => {
   ): BackupConfig => ({
     cleanup: { pendingFileCount: 0, failedFileCount: 0 },
     databaseId: logicalDatabase.id,
-    storageId: null,
+    storages: [],
+    completedBackupCount: 0,
     isBackupsEnabled: true,
     encryption: 'NONE',
     settings: {
@@ -1220,7 +1220,8 @@ describe('DatabaseConfigComponent backup configuration', () => {
   const physicalConfig: BackupConfig = {
     cleanup: { pendingFileCount: 0, failedFileCount: 0 },
     databaseId: physicalDatabase.id,
-    storageId: null,
+    storages: [],
+    completedBackupCount: 0,
     isBackupsEnabled: true,
     encryption: 'NONE',
     settings: {
@@ -1250,44 +1251,11 @@ describe('DatabaseConfigComponent backup configuration', () => {
       kind: 'logical',
       database: logicalDatabase,
       config: buildLogicalConfig(),
-      backupHistory: mockApi.get('/logical-backups', 200, {
-        totalUsageMb: 0,
-        items: [
-          {
-            id: 'old-backup',
-            databaseId: logicalDatabase.id,
-            storageId: 'old-storage',
-            status: 'COMPLETED',
-            sizeMb: 1,
-            rawDatabaseSizeMb: 1,
-            durationMs: 1,
-            encryption: 'NONE',
-            verificationStatus: 'NOT_VERIFIED',
-            createdAt: '2026-10-29T10:00:00Z',
-          },
-        ],
-      }),
     },
     {
       kind: 'physical',
       database: physicalDatabase,
       config: physicalConfig,
-      backupHistory: mockApi.get('/physical-backups', 200, {
-        items: [
-          {
-            id: 'old-backup',
-            type: 'FULL',
-            status: 'COMPLETED',
-            timelineId: 1,
-            startLsn: '0/1000000',
-            stopLsn: '0/2000000',
-            hasGapBefore: false,
-            sizeMb: 1,
-            createdAt: '2026-10-29T10:00:00Z',
-          },
-        ],
-        totalUsageMb: 1,
-      }),
     },
   ];
 
@@ -1511,20 +1479,28 @@ describe('DatabaseConfigComponent backup configuration', () => {
       const showAlert = vi.fn();
       vi.stubGlobal('alert', showAlert);
       let isStorageFailing = true;
+      const archiveStorage = {
+        id: 'archive-storage-id',
+        workspaceId: database.workspaceId,
+        name: 'Archive',
+        settings: { type: 'LOCAL' as const },
+      };
+      const failure = () => HttpResponse.json(buildProblem('internal', 500), { status: 500 });
       renderSavedDatabaseConfig(database, [
         mockApi.get('/backup-configs/{databaseId}', 200, {
           ...config,
-          storageId: 'archive-storage-id',
+          storages: [
+            {
+              storageId: archiveStorage.id,
+              sync: { storedBackupCount: 0, pendingBackupCount: 0, failingBackupCount: 0 },
+            },
+          ],
         }),
         http.get(`*${API_BASE_PATH}/storages/:storageId`, () =>
-          isStorageFailing
-            ? HttpResponse.json(buildProblem('internal', 500), { status: 500 })
-            : HttpResponse.json({
-                id: 'archive-storage-id',
-                workspaceId: database.workspaceId,
-                name: 'Archive',
-                settings: { type: 'LOCAL' },
-              }),
+          isStorageFailing ? failure() : HttpResponse.json(archiveStorage),
+        ),
+        http.get(`*${API_BASE_PATH}/storages`, () =>
+          isStorageFailing ? failure() : HttpResponse.json({ items: [archiveStorage] }),
         ),
         ...declareBackupConfigRequests(),
       ]);
@@ -1723,137 +1699,119 @@ describe('DatabaseConfigComponent backup configuration', () => {
     expect(screen.getByText('Retry backup if failed')).toBeTruthy();
   });
 
-  describe.each(BACKUP_EDITORS)(
-    'after a storage was cleared in the $kind section',
-    ({ database, config, backupHistory }) => {
-      const renderConfigWithStoredStorage = (targetStorageId: string) => {
-        let storedConfig: BackupConfig = { ...config, storageId: 'old-storage' };
-        const submitted: BackupConfigInput[] = [];
-        const buildStorage = ({ id, name }: { id: string; name: string }) => ({
-          id,
-          workspaceId: database.workspaceId,
-          name,
-          settings: { type: 'LOCAL' as const },
-        });
-        renderSavedDatabaseConfig(database, [
-          http.get(`*${API_BASE_PATH}/backup-configs/:databaseId`, () =>
-            HttpResponse.json(storedConfig),
-          ),
-          http.put(`*${API_BASE_PATH}/backup-configs/:databaseId`, async ({ request }) => {
-            const saved = (await request.json()) as BackupConfigInput;
-            submitted.push(saved);
-            storedConfig = { ...storedConfig, storageId: saved.storageId };
+  describe('of the physical Storage section', () => {
+    const physicalStorages = ['Archive A', 'Archive B'].map((name) => ({
+      id: name.toLowerCase().replace(' ', '-'),
+      workspaceId: physicalDatabase.workspaceId,
+      name,
+      settings: { type: 'LOCAL' as const },
+    }));
 
-            return HttpResponse.json(storedConfig);
-          }),
-          mockApi.get('/storages', 200, {
-            items: [
-              buildStorage({ id: 'old-storage', name: 'Previous archive' }),
-              buildStorage({ id: 'target-storage', name: 'Archive' }),
-            ],
-          }),
-          http.get(`*${API_BASE_PATH}/storages/:storageId`, ({ params }) =>
-            HttpResponse.json(
-              buildStorage({ id: String(params.storageId), name: 'Shown archive' }),
-            ),
-          ),
-          backupHistory,
-        ]);
-
-        return {
-          submitted,
-          targetName: targetStorageId === 'old-storage' ? 'Previous archive' : 'Archive',
-        };
-      };
-
-      it.each(['old-storage', 'target-storage'])(
-        'warns before reassignment to %s when the section opens again',
-        async (storageId) => {
-          const { submitted, targetName } = renderConfigWithStoredStorage(storageId);
-          await screen.findByText('Backups enabled');
-
-          await openBackupSection();
-          const storageField = (await screen.findByText('Storage')).parentElement!;
-          await waitFor(() =>
-            expect(within(storageField).queryByRole('button', { name: 'Clear' })).toBeTruthy(),
-          );
-
-          fireEvent.click(within(storageField).queryByRole('button', { name: 'Clear' })!);
-          fireEvent.click(await screen.findByRole('button', { name: /Save$/ }));
-          await waitFor(() => expect(submitted).toHaveLength(1));
-
-          expect(submitted[0].storageId).toBeNull();
-
-          await waitFor(() => expect(screen.queryByRole('button', { name: /Save$/ })).toBeNull());
-          await screen.findByText('Backups enabled');
-
-          await openBackupSection();
-          const reopenedField = (await screen.findByText('Storage')).parentElement!;
-          fireEvent.click(reopenedField.querySelector('[role="combobox"]')!);
-          const option = await waitFor(() => {
-            const storageOption = screen.queryByRole('option', { name: `${targetName}` });
-            expect(storageOption).toBeTruthy();
-            return storageOption!;
-          });
-          fireEvent.click(option);
-
-          fireEvent.click(await screen.findByRole('button', { name: /Save$/ }));
-
-          expect(
-            await screen.findByText(/Switching storage immediately removes the old backup history/),
-          ).toBeTruthy();
-          expect(submitted).toHaveLength(1);
-
-          fireEvent.click(
-            screen.getByRole('button', { name: 'Switch storage and remove history' }),
-          );
-
-          await waitFor(() => expect(submitted).toHaveLength(2));
-          expect(submitted[1].storageId).toBe(storageId);
+    const buildListedConfig = (
+      secondStorageSync: BackupConfig['storages'][number]['sync'],
+    ): BackupConfig => ({
+      ...physicalConfig,
+      completedBackupCount: 10,
+      storages: [
+        {
+          storageId: 'archive-a',
+          sync: { storedBackupCount: 10, pendingBackupCount: 0, failingBackupCount: 0 },
         },
-      );
-    },
-  );
+        { storageId: 'archive-b', sync: secondStorageSync },
+      ],
+    });
 
-  it.each(BACKUP_EDITORS)(
-    'cancels unfinished history after configuration loading fails in the $kind editor',
-    async ({ database, config, kind }) => {
-      renderSavedDatabaseConfig(database, [
-        mockApi.get('/backup-configs/{databaseId}', 200, config),
-        ...declareBackupConfigRequests(),
+    const renderPhysicalStorages = (listedConfig: BackupConfig) => {
+      renderSavedDatabaseConfig(physicalDatabase, [
+        mockApi.get('/backup-configs/{databaseId}', 200, listedConfig),
+        mockApi.get('/storages', 200, { items: physicalStorages }),
       ]);
-      await screen.findByText('Backups enabled');
 
-      const historyPath = kind === 'logical' ? '/logical-backups' : '/physical-backups';
-      const failedConfig = mockApi.pending('get', '/backup-configs/{databaseId}');
-      const obsoleteHistory = mockApi.pending('get', historyPath);
-      mockServer.use(failedConfig.handler, obsoleteHistory.handler);
-      const sectionTitle = screen.getByText(BACKUP_SECTION_TITLE).parentElement!;
+      return screen.findByRole('list', { name: 'Storages' });
+    };
 
-      fireEvent.click(sectionTitle.querySelector(EDIT_ICON_SELECTOR)!.parentElement!);
-      const getHistoryRequests = () =>
-        mockServer
-          .getRequests()
-          .filter((request) => new URL(request.url).pathname === `/api/v1${historyPath}`);
-      await waitFor(() => expect(getHistoryRequests()).toHaveLength(1));
+    const getStorageItemTexts = (storageList: HTMLElement) =>
+      within(storageList)
+        .getAllByRole('listitem')
+        .map((item) => item.textContent);
 
-      await finishApiResponse(mockServer, `/api/v1/backup-configs/${database.id}`, () =>
-        failedConfig.respond(HttpResponse.json(buildProblem('internal', 500), { status: 500 })),
+    it('marks the primary storage and shows how many backups the other storage holds', async () => {
+      const storageList = await renderPhysicalStorages(
+        buildListedConfig({ storedBackupCount: 7, pendingBackupCount: 3, failingBackupCount: 0 }),
       );
-      await screen.findByRole('button', { name: 'Retry' });
+      await within(storageList).findByText('Archive A');
 
-      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(getStorageItemTexts(storageList)).toEqual([
+        'Archive APrimary',
+        'Archive BCopied 7 of 10',
+      ]);
 
-      expect(getHistoryRequests()[0].signal.aborted).toBe(true);
+      const primaryStorageItem = within(storageList).getAllByRole('listitem')[0];
 
-      await finishCancelledApiResponse(mockServer, `/api/v1${historyPath}`, () =>
-        obsoleteHistory.respond(HttpResponse.json({ items: [], totalUsageMb: 0 })),
+      expect(primaryStorageItem.querySelector('img')?.getAttribute('src')).toBe(
+        getStorageLogoFromType(StorageType.LOCAL),
+      );
+    });
+
+    it('names the failing copies of the other storage in words', async () => {
+      const storageList = await renderPhysicalStorages(
+        buildListedConfig({ storedBackupCount: 4, pendingBackupCount: 5, failingBackupCount: 1 }),
+      );
+      await within(storageList).findByText('Archive A');
+
+      expect(getStorageItemTexts(storageList)).toEqual([
+        'Archive APrimary',
+        'Archive BCopied 4 of 10Copies failing: 1',
+      ]);
+    });
+
+    it('shows the cleanup of a removed storage beside Storage after the removal is confirmed', async () => {
+      const submitted: BackupConfigInput[] = [];
+      const syncedSync = { storedBackupCount: 10, pendingBackupCount: 0, failingBackupCount: 0 };
+      let currentConfig = buildListedConfig(syncedSync);
+      renderSavedDatabaseConfig(physicalDatabase, [
+        http.get(`*${API_BASE_PATH}/backup-configs/:databaseId`, () =>
+          HttpResponse.json(currentConfig),
+        ),
+        mockApi.get('/backup-configs/{databaseId}/storage-removal-impacts', 200, {
+          backupsToDeleteCount: 0,
+          fullBackupsToDeleteCount: 0,
+          incrementalBackupsToDeleteCount: 0,
+          lostWalSegmentCount: 0,
+          lostWalTimeRanges: [],
+        }),
+        http.put(`*${API_BASE_PATH}/backup-configs/:databaseId`, async ({ request }) => {
+          submitted.push((await request.json()) as BackupConfigInput);
+          currentConfig = {
+            ...currentConfig,
+            storages: [{ storageId: 'archive-a', sync: syncedSync }],
+            cleanup: { pendingFileCount: 3, failedFileCount: 0 },
+          };
+
+          return HttpResponse.json(currentConfig);
+        }),
+        mockApi.get('/storages', 200, { items: physicalStorages }),
+      ]);
+      await screen.findByText('Archive B');
+
+      await openBackupSection();
+      fireEvent.click(await screen.findByRole('button', { name: 'Remove Archive B' }));
+      fireEvent.click(screen.getByRole('button', { name: /Save$/ }));
+      const confirmation = await screen.findByRole('dialog');
+
+      expect(confirmation.textContent).toContain('Every backup stays in the remaining storages.');
+
+      fireEvent.click(
+        within(confirmation).getByRole('button', { name: 'Remove storages and save' }),
       );
 
-      expect(getHistoryRequests()).toHaveLength(1);
-      expect(screen.getByText('Backups enabled')).toBeTruthy();
-    },
-  );
+      expect(await screen.findByText('Deleting old files. Files remaining: 3.')).toBeTruthy();
+      expect(submitted.map((config) => config.storages)).toEqual([[{ storageId: 'archive-a' }]]);
+      expect(getStorageItemTexts(screen.getByRole('list', { name: 'Storages' }))).toEqual([
+        'Archive APrimary',
+      ]);
+    });
+  });
 
   it.each(BACKUP_EDITORS)(
     'shows an accepted storage switch in the $kind configuration view after a save',
@@ -1915,8 +1873,39 @@ describe('DatabaseConfigComponent backup configuration', () => {
     },
   );
 
-  it('keeps earlier cleanup visible when a second reassignment adds no files', async () => {
-    let currentConfig = { ...buildLogicalConfig(), storageId: 'archive-a' };
+  it('re-reads the logical config while backup copies wait and shows the new sync counts', async () => {
+    const buildCopyingConfig = (storedBackupCount: number, pendingBackupCount: number) => ({
+      ...buildLogicalConfig(),
+      completedBackupCount: 3,
+      storages: [
+        {
+          storageId: 'archive-id',
+          sync: { storedBackupCount, pendingBackupCount, failingBackupCount: 0 },
+        },
+      ],
+    });
+    let configReads = 0;
+    renderSavedDatabaseConfig(logicalDatabase, [
+      http.get(`*${API_BASE_PATH}/backup-configs/:databaseId`, () =>
+        HttpResponse.json(
+          ++configReads === 1 ? buildCopyingConfig(1, 2) : buildCopyingConfig(3, 0),
+        ),
+      ),
+      ...declareBackupConfigRequests(),
+    ]);
+
+    expect(await screen.findByText('Copied 1 of 3')).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText(/^Copied /)).toBeNull());
+    expect(configReads).toBeGreaterThan(1);
+  });
+
+  it('keeps earlier cleanup visible when a second storage replacement adds no files', async () => {
+    const toConfigStorages = (storageIds: string[]) =>
+      storageIds.map((storageId) => ({
+        storageId,
+        sync: { storedBackupCount: 0, pendingBackupCount: 0, failingBackupCount: 0 },
+      }));
+    let currentConfig = { ...buildLogicalConfig(), storages: toConfigStorages(['archive-a']) };
     const storages = ['a', 'b', 'c'].map((archive) => ({
       id: `archive-${archive}`,
       workspaceId: logicalDatabase.workspaceId,
@@ -1930,11 +1919,13 @@ describe('DatabaseConfigComponent backup configuration', () => {
       ),
       http.put(`*${API_BASE_PATH}/backup-configs/:databaseId`, async ({ request }) => {
         const config = (await request.json()) as BackupConfigInput;
-        savedSelections.push(config.storageId!);
+        const savedStorageIds = config.storages.map((storage) => storage.storageId);
+        savedSelections.push(...savedStorageIds);
         currentConfig = {
           ...config,
           databaseId: logicalDatabase.id,
-          storageId: config.storageId!,
+          storages: toConfigStorages(savedStorageIds),
+          completedBackupCount: 0,
           cleanup: { pendingFileCount: 4, failedFileCount: 1 },
         };
         return HttpResponse.json(currentConfig);
@@ -1947,20 +1938,16 @@ describe('DatabaseConfigComponent backup configuration', () => {
     ]);
     await screen.findByText('Archive A');
 
-    for (const archive of ['B', 'C']) {
+    for (const [previousArchive, archive] of [
+      ['A', 'B'],
+      ['B', 'C'],
+    ]) {
       await openBackupSection();
-      const storageField = screen.getByText('Storage').parentElement!;
-      fireEvent.click(storageField.querySelector('[role="combobox"]')!);
-      const option = await waitFor(() => {
-        const storageOption = screen.queryByRole('option', { name: `Archive ${archive}` });
-        expect(storageOption).toBeTruthy();
-        return storageOption!;
-      });
-      fireEvent.click(option);
+      fireEvent.click(await screen.findByRole('combobox', { name: 'Add storage' }));
+      fireEvent.click(await screen.findByRole('option', { name: `Archive ${archive}` }));
+      fireEvent.click(screen.getByRole('button', { name: `Remove Archive ${previousArchive}` }));
       fireEvent.click(screen.getByRole('button', { name: /Save$/ }));
-      fireEvent.click(
-        await screen.findByRole('button', { name: 'Switch storage and remove history' }),
-      );
+      fireEvent.click(await screen.findByRole('button', { name: 'Remove storages and save' }));
       await screen.findByText('Deleting old files. Files remaining: 4.');
     }
 
@@ -2137,7 +2124,7 @@ describe('DatabaseConfigComponent backup configuration', () => {
         config.settings.type === 'LOGICAL' ? 'Most recent backups' : 'Most recent full backups';
       const retentionInput = screen.getByRole('spinbutton', { name: retentionLabel });
       fireEvent.change(retentionInput, { target: { value: '37' } });
-      fireEvent.click(screen.getByRole('combobox', { name: 'Storage' }));
+      fireEvent.click(screen.getByRole('combobox', { name: /^(Storage|Add storage)$/ }));
       fireEvent.click(await screen.findByText('Draft archive'));
       retentionInput.focus();
       view.container.style.height = '200px';
@@ -2159,12 +2146,14 @@ describe('DatabaseConfigComponent backup configuration', () => {
         'value',
         '37',
       );
-      expect(
-        screen
-          .getByRole('combobox', { name: 'Storage' })
-          .closest('div')
-          ?.querySelector('button[role="combobox"]')?.textContent,
-      ).toBe('Draft archive');
+      const storageList = screen.queryByRole('list', { name: 'Storages' });
+      const chosenStorageText = storageList
+        ? storageList.textContent
+        : screen
+            .getByRole('combobox', { name: 'Storage' })
+            .closest('div')
+            ?.querySelector('button[role="combobox"]')?.textContent;
+      expect(chosenStorageText).toContain('Draft archive');
       expect(document.activeElement).toBe(retentionInput);
       expect(view.container.scrollTop).toBe(180);
       expect(screen.getByRole('button', { name: /Save$/ })).toBeTruthy();
@@ -2232,7 +2221,7 @@ describe('DatabaseConfigComponent backup configuration', () => {
           );
         });
       } else if (contextChange === 'session') {
-        act(() => activateSession({ token: 'replacement-session', userId: 'replacement-user' }));
+        act(() => activateSession({ userId: 'replacement-user' }));
       } else {
         view.unmount();
       }
@@ -2303,7 +2292,7 @@ describe('DatabaseConfigComponent backup configuration', () => {
             expect(screen.queryByText('Deleting old files. Files remaining: 3.')).toBeNull(),
           );
       } else if (contextChange === 'session') {
-        act(() => activateSession({ token: 'new-session', userId: 'new-user' }));
+        act(() => activateSession({ userId: 'new-user' }));
       } else view.unmount();
 
       await releaseAndSettle(
@@ -2348,7 +2337,8 @@ describe('DatabaseConfigComponent backup configuration', () => {
     const buildPhysicalConfig = (settings: Partial<PhysicalSettings> = {}): BackupConfig => ({
       cleanup: { pendingFileCount: 0, failedFileCount: 0 },
       databaseId: incrementalDatabase.id,
-      storageId: null,
+      storages: [],
+      completedBackupCount: 0,
       isBackupsEnabled: true,
       encryption: 'NONE',
       settings: {
@@ -2474,7 +2464,7 @@ describe('DatabaseConfigComponent backup configuration', () => {
 
       expect(submitted[0]).toEqual({
         isBackupsEnabled: true,
-        storageId: null,
+        storages: [],
         encryption: 'NONE',
         settings: {
           ...config.settings,
@@ -2494,7 +2484,7 @@ describe('DatabaseConfigComponent backup configuration', () => {
 
       expect(submitted[0]).toEqual({
         isBackupsEnabled: true,
-        storageId: null,
+        storages: [],
         encryption: 'NONE',
         settings: {
           ...config.settings,
@@ -2806,5 +2796,319 @@ describe('DatabaseConfigComponent action feedback', () => {
 
     expect(screen.queryByText(REFUSAL_MESSAGE)).toBeNull();
     heldTest.cancel();
+  });
+});
+
+describe('DatabaseConfigComponent restore verification of a physical database', () => {
+  const physicalDatabase = buildSavedDatabase(DatabaseType.POSTGRES_PHYSICAL, {
+    backupType: 'FULL_INCREMENTAL',
+  } as Partial<DatabaseSettings>);
+  const unsavedConfig = {
+    databaseId: physicalDatabase.id,
+    isAutomaticVerificationEnabled: false,
+    scheduleType: 'AFTER_BACKUP' as const,
+    schedule: { type: 'DAILY' as const, timeOfDay: '04:00' },
+    afterBackupKinds: ['FULL' as const],
+    notificationTriggers: [],
+  };
+
+  it('closes the section and shows verification after each full backup once saved with the default kind', async () => {
+    let storedConfig = unsavedConfig;
+    const submittedConfigs: unknown[] = [];
+    renderSavedDatabaseConfig(physicalDatabase, [
+      http.get(`*${API_BASE_PATH}/verification-configs/:databaseId`, () =>
+        HttpResponse.json(storedConfig),
+      ),
+      http.put(`*${API_BASE_PATH}/verification-configs/:databaseId`, async ({ request }) => {
+        const submittedConfig = (await request.json()) as Omit<typeof unsavedConfig, 'databaseId'>;
+        submittedConfigs.push(submittedConfig);
+        storedConfig = { ...submittedConfig, databaseId: physicalDatabase.id };
+
+        return HttpResponse.json(storedConfig);
+      }),
+    ]);
+    const sectionTitle = await screen.findByText('Restore verification');
+
+    fireEvent.click(sectionTitle.parentElement!.querySelector(EDIT_ICON_SELECTOR)!.parentElement!);
+    fireEvent.click(await screen.findByRole('switch', { name: 'Scheduled verification' }));
+    expect(await screen.findByText('Backup types')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(screen.queryByRole('switch')).toBeNull());
+    expect(submittedConfigs).toEqual([
+      expect.objectContaining({
+        isAutomaticVerificationEnabled: true,
+        scheduleType: 'AFTER_BACKUP',
+        afterBackupKinds: ['FULL'],
+      }),
+    ]);
+    expect(await screen.findByText('After backup')).toBeTruthy();
+    expect(screen.getByText('Full')).toBeTruthy();
+  });
+});
+
+describe('DatabaseConfigComponent of a physical database whose source has no slot WAL limit', () => {
+  const slotWalLimitCopy = DICTIONARIES.en.databases.slotWalLimit;
+  const physicalDatabase = buildSavedDatabase(DatabaseType.POSTGRES_PHYSICAL);
+  const missingLimitServerText = 'max_slot_wal_keep_size is -1 on this server';
+  const missingLimitResult = {
+    isConnected: false,
+    reason: 'NO_SLOT_WAL_LIMIT',
+    error: missingLimitServerText,
+  } as const;
+  const slotWalLimitRefusal = buildProblem('slot_wal_limit_missing', 400);
+  const unsettableCheck: ApiComponents['schemas']['SlotWalLimitCheck'] = {
+    isLimitSet: false,
+    proposedLimitBytes: 10 * 1024 * 1024 * 1024,
+    canSetLimit: false,
+    hasOtherSlots: false,
+    isOtherSlotAboveProposedLimit: false,
+    isManagedService: false,
+  };
+
+  const mockSavedTestResultsInOrder = (
+    ...results: ApiComponents['schemas']['DatabaseTestResult'][]
+  ) => {
+    let testCount = 0;
+
+    return http.post(`*${API_BASE_PATH}/databases/:databaseId/test`, () => {
+      testCount++;
+
+      return HttpResponse.json(results[Math.min(testCount, results.length) - 1]);
+    });
+  };
+
+  const recordChecks = () => {
+    const sentChecks: ApiComponents['schemas']['DatabaseSettingsTarget'][] = [];
+    const handler = http.post(`*${API_BASE_PATH}/slot-wal-limit-checks`, async ({ request }) => {
+      sentChecks.push((await request.json()) as ApiComponents['schemas']['DatabaseSettingsTarget']);
+
+      return HttpResponse.json(unsettableCheck);
+    });
+
+    return { sentChecks, handler };
+  };
+
+  const renderPhysicalConfig = (handlers: RequestHandler[], isCanManageDBs = true) => {
+    mockServer.use(
+      ...handlers,
+      mockApi.get('/notifiers', 200, {
+        items: [
+          {
+            id: 'alerts-id',
+            workspaceId: 'workspace-id',
+            name: 'Alerts',
+            lastSendError: null,
+            settings: { type: 'DISCORD' as const },
+          },
+        ],
+      }),
+      mockApi.pending('get', '/backup-configs/{databaseId}').handler,
+      mockApi.pending('get', '/storages').handler,
+      mockApi.pending('get', '/healthcheck-configs/{databaseId}').handler,
+      mockApi.pending('get', '/verification-configs/{databaseId}').handler,
+    );
+
+    return renderScreen(
+      <DatabaseConfigComponent
+        database={physicalDatabase}
+        onDatabaseChanged={() => {}}
+        onDatabaseDeleted={() => {}}
+        onDatabaseCopied={() => {}}
+        onDatabaseTransferred={() => {}}
+        isCanManageDBs={isCanManageDBs}
+      />,
+    );
+  };
+
+  const clickScreenTest = async () =>
+    fireEvent.click(await screen.findByRole('button', { name: 'Test connection' }));
+
+  const openDialogFromNotice = async () => {
+    fireEvent.click(await screen.findByRole('button', { name: slotWalLimitCopy.howToSet }));
+    await screen.findByRole('dialog', { name: slotWalLimitCopy.title });
+    await screen.findByText(slotWalLimitCopy.instructions.runAsSuperuser);
+  };
+
+  const renameTo = async (user: ReturnType<typeof renderScreen>['user'], name: string) => {
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit Shop' }));
+    const nameInput = screen.getByPlaceholderText('Enter name...') as HTMLInputElement;
+    await user.clear(nameInput);
+    await user.type(nameInput, name);
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    return nameInput;
+  };
+
+  it('shows the notice with its action when an editor tests the database', async () => {
+    renderPhysicalConfig([mockSavedTestResultsInOrder(missingLimitResult)]);
+
+    await clickScreenTest();
+
+    expect(await screen.findByText(slotWalLimitCopy.settingsNotice)).toBeTruthy();
+    expect(screen.getByRole('button', { name: slotWalLimitCopy.howToSet })).toBeTruthy();
+    expect(screen.queryByText(new RegExp(missingLimitServerText))).toBeNull();
+    expect(screen.queryByText(/could not be reached/)).toBeNull();
+  });
+
+  it('shows a calm hint without the action when a viewer tests the database', async () => {
+    renderPhysicalConfig([mockSavedTestResultsInOrder(missingLimitResult)], false);
+
+    await clickScreenTest();
+
+    expect(await screen.findByText(slotWalLimitCopy.viewerHint)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: slotWalLimitCopy.howToSet })).toBeNull();
+    expect(screen.queryByText(slotWalLimitCopy.settingsNotice)).toBeNull();
+    expect(screen.queryByText(new RegExp(missingLimitServerText))).toBeNull();
+    expect(screen.queryByText(/could not be reached/)).toBeNull();
+  });
+
+  it('keeps the name editor open under the notice when a rename is refused', async () => {
+    const { user } = renderPhysicalConfig([
+      mockApi.put('/databases/{databaseId}', 400, slotWalLimitRefusal),
+    ]);
+
+    const nameInput = await renameTo(user, 'Storefront');
+
+    expect(await screen.findByText(slotWalLimitCopy.settingsNotice)).toBeTruthy();
+    expect(nameInput.value).toBe('Storefront');
+    expect(screen.queryByText(/Could not connect/)).toBeNull();
+  });
+
+  it('shows the notice inside the notifiers section with the chosen notifiers when their save is refused', async () => {
+    renderPhysicalConfig([mockApi.put('/databases/{databaseId}', 400, slotWalLimitRefusal)]);
+    const notifiersTitle = (await screen.findByText('Notifiers settings')).parentElement!;
+    fireEvent.click(notifiersTitle.querySelector(EDIT_ICON_SELECTOR)!.parentElement!);
+    fireEvent.click(await screen.findByRole('combobox', { name: 'Notifiers' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'Alerts' }));
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByText(slotWalLimitCopy.settingsNotice)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+    // Save stays offered only while the chosen notifiers differ from the saved ones.
+    expect(screen.getByRole('button', { name: 'Save' })).toBeTruthy();
+    expect(screen.queryByText(/Could not connect/)).toBeNull();
+  });
+
+  it('opens the dialog without a separate notice when a connection section save is refused', async () => {
+    const { handler: checkHandler } = recordChecks();
+    renderPhysicalConfig([
+      mockApi.post('/database-tests', 200, { isConnected: true }),
+      mockApi.put('/databases/{databaseId}', 400, slotWalLimitRefusal),
+      checkHandler,
+    ]);
+    await openConnectionSection();
+    fireEvent.change(getInputByPlaceholder(/host$/), { target: { value: 'replica.example.com' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'replica-password' } });
+
+    clickTest();
+    await clickSave();
+
+    expect(await screen.findByRole('dialog', { name: slotWalLimitCopy.title })).toBeTruthy();
+    expect(screen.queryByText(slotWalLimitCopy.settingsNotice)).toBeNull();
+    expect(getInputByPlaceholder(/host$/).value).toBe('replica.example.com');
+  });
+
+  it('checks with the stored secrets and keeps the name editor open when the dialog opens', async () => {
+    const { sentChecks, handler: checkHandler } = recordChecks();
+    const { user } = renderPhysicalConfig([
+      mockApi.put('/databases/{databaseId}', 400, slotWalLimitRefusal),
+      checkHandler,
+    ]);
+    const nameInput = await renameTo(user, 'Storefront');
+
+    await openDialogFromNotice();
+
+    expect(sentChecks).toHaveLength(1);
+    expect(sentChecks[0].databaseId).toBe('database-id');
+    expect(sentChecks[0].settings).toMatchObject({ host: 'db.example.com' });
+    expect(sentChecks[0].settings).not.toHaveProperty('password');
+    expect(nameInput.value).toBe('Storefront');
+  });
+
+  it('keeps the refused rename open after a passing Check again and saves it again', async () => {
+    const { handler: checkHandler } = recordChecks();
+    const sentNames: string[] = [];
+    let isSaveAccepted = false;
+    const { user } = renderPhysicalConfig([
+      http.put(`*${API_BASE_PATH}/databases/:databaseId`, async ({ request }) => {
+        const sentDatabase = (await request.json()) as { name: string };
+        sentNames.push(sentDatabase.name);
+
+        return isSaveAccepted
+          ? HttpResponse.json({ ...physicalDatabase, name: sentDatabase.name })
+          : HttpResponse.json(slotWalLimitRefusal, { status: 400 });
+      }),
+      mockSavedTestResultsInOrder({ isConnected: true }),
+      checkHandler,
+    ]);
+    const nameInput = await renameTo(user, 'Storefront');
+    await openDialogFromNotice();
+
+    fireEvent.click(screen.getByRole('button', { name: slotWalLimitCopy.checkAgain }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.queryByText(slotWalLimitCopy.settingsNotice)).toBeNull();
+    expect(nameInput.value).toBe('Storefront');
+
+    isSaveAccepted = true;
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(sentNames).toEqual(['Storefront', 'Storefront']));
+  });
+
+  it('closes the dialog and the notice when Check again passes', async () => {
+    const { handler: checkHandler } = recordChecks();
+    renderPhysicalConfig([
+      mockSavedTestResultsInOrder(missingLimitResult, { isConnected: true }),
+      checkHandler,
+    ]);
+    await clickScreenTest();
+    await openDialogFromNotice();
+
+    fireEvent.click(screen.getByRole('button', { name: slotWalLimitCopy.checkAgain }));
+
+    expect(await screen.findByText('Connection test successful!')).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.queryByText(slotWalLimitCopy.settingsNotice)).toBeNull();
+  });
+
+  it('closes the dialog and shows the connection failure when Check again fails for another reason', async () => {
+    const { handler: checkHandler } = recordChecks();
+    renderPhysicalConfig([
+      mockSavedTestResultsInOrder(missingLimitResult, {
+        isConnected: false,
+        reason: 'BAD_CREDENTIALS',
+        error: 'password authentication failed',
+      }),
+      checkHandler,
+    ]);
+    await clickScreenTest();
+    await openDialogFromNotice();
+
+    fireEvent.click(screen.getByRole('button', { name: slotWalLimitCopy.checkAgain }));
+
+    expect(
+      await screen.findByText('The database could not be reached: password authentication failed'),
+    ).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.queryByText(slotWalLimitCopy.settingsNotice)).toBeNull();
+  });
+
+  it('keeps the notice and its action after the dialog is closed', async () => {
+    const { handler: checkHandler } = recordChecks();
+    renderPhysicalConfig([mockSavedTestResultsInOrder(missingLimitResult), checkHandler]);
+    await clickScreenTest();
+    await openDialogFromNotice();
+
+    const [, footerCloseButton] = within(screen.getByRole('dialog')).getAllByRole('button', {
+      name: 'Close',
+    });
+    fireEvent.click(footerCloseButton);
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.getByText(slotWalLimitCopy.settingsNotice)).toBeTruthy();
+    expect(screen.getByRole('button', { name: slotWalLimitCopy.howToSet })).toBeTruthy();
   });
 });

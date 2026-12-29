@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,13 +30,28 @@ const dataDirTmpfsOptions = "rw,size=512m"
 
 const loopbackIP = "127.0.0.1"
 
+// Local Linux daemons stay loopback-only; when TESTCONTAINERS_HOST_OVERRIDE points at a remote or
+// WSL2 VM daemon address, Docker must publish on that address so the host can reach the container.
+func getContainerBindIP() netip.Addr {
+	//nolint:forbidigo // TESTCONTAINERS_HOST_OVERRIDE is a testcontainers-go runtime variable, not an application config field.
+	if override := strings.TrimSpace(os.Getenv("TESTCONTAINERS_HOST_OVERRIDE")); override != "" {
+		if addr, err := netip.ParseAddr(override); err == nil {
+			return addr
+		}
+
+		return netip.IPv4Unspecified()
+	}
+
+	return netip.MustParseAddr(loopbackIP)
+}
+
 // One retry covers a transient boot failure, a second covers a back-to-back repeat under the same
 // load spike. More would only delay the report of a genuinely broken image.
 const containerBootAttempts = 3
 
 const failedContainerOutputTailBytes = 8 * 1024
 
-// Child runs keep distinct run IDs; their root run label lets scripts/test.sh remove their resources
+// Child runs keep distinct run IDs; their root run label lets scripts/run_tests.py remove their resources
 // after interruption without touching another outer run.
 const (
 	testRunIDVariable     = "DATABASUS_TEST_RUN_ID"
@@ -66,9 +83,10 @@ func StartNetwork(t *testing.T) string {
 		t.Fatalf("failed to create test network: %v", err)
 	}
 
-	t.Cleanup(func() {
-		if err := testNetwork.Remove(context.WithoutCancel(t.Context())); err != nil {
-			t.Logf("failed to remove test network: %v", err)
+	owner := CleanupOwner(t)
+	owner.Cleanup(func() {
+		if err := testNetwork.Remove(context.WithoutCancel(owner.Context())); err != nil {
+			owner.Logf("failed to remove test network: %v", err)
 		}
 	})
 
@@ -147,6 +165,16 @@ func bootContainer(t *testing.T, req testcontainers.ContainerRequest) testcontai
 		imageName = req.Repo + ":" + req.Tag
 	}
 
+	return bootResolvedContainer(t, req, imageName)
+}
+
+func bootResolvedContainer(
+	t *testing.T,
+	req testcontainers.ContainerRequest,
+	imageName string,
+) testcontainers.Container {
+	t.Helper()
+
 	var lastErr error
 
 	req.Labels = withTestRunLabel(t, req.Labels)
@@ -157,13 +185,14 @@ func bootContainer(t *testing.T, req testcontainers.ContainerRequest) testcontai
 			Started:          true,
 		})
 		if err == nil {
-			t.Cleanup(func() {
+			owner := CleanupOwner(t)
+			owner.Cleanup(func() {
 				// The container's data is thrown away with it, so a graceful stop only costs time.
 				if err := container.Terminate(
-					context.WithoutCancel(t.Context()),
+					context.WithoutCancel(owner.Context()),
 					testcontainers.StopTimeout(0),
 				); err != nil {
-					t.Logf("failed to terminate %s container: %v", imageName, err)
+					owner.Logf("failed to terminate %s container: %v", imageName, err)
 				}
 			})
 
@@ -189,7 +218,7 @@ func newLabelledNetwork(t *testing.T) (*testcontainers.DockerNetwork, error) {
 	t.Helper()
 	var createdNetwork *testcontainers.DockerNetwork
 
-	err := WithFreeSubnet(func(ipam *dockernetwork.IPAM) error {
+	err := WithFreeSubnet(t.Context(), func(ipam *dockernetwork.IPAM) error {
 		var err error
 		createdNetwork, err = network.New(
 			t.Context(),
@@ -218,6 +247,16 @@ func addTestRunLabel(labels map[string]string) (map[string]string, error) {
 	variables, _, err := config.ReadVariables(config.LoadSpec{})
 	if err != nil {
 		return nil, fmt.Errorf("read test run labels: %w", err)
+	}
+
+	if marker := variables["DATABASUS_TEST_DOCKER_MARKER"]; marker != "" {
+		file, err := os.OpenFile(marker, os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("record Docker use: %w", err)
+		}
+		if err := file.Close(); err != nil {
+			return nil, fmt.Errorf("close Docker marker: %w", err)
+		}
 	}
 
 	testRunID := variables[testRunIDVariable]

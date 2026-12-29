@@ -24,8 +24,10 @@ import (
 	"databasus-backend/internal/lib/logging"
 	"databasus-backend/internal/modules/backups/internal/config"
 	"databasus-backend/internal/modules/backups/internal/physical/catalog"
+	"databasus-backend/internal/modules/backups/internal/physical/clusteradoption"
 	"databasus-backend/internal/modules/backups/internal/physical/streamhealth"
 	"databasus-backend/internal/modules/backups/internal/runcontext"
+	"databasus-backend/internal/modules/backups/internal/storagewriteincidents"
 	"databasus-backend/internal/modules/databases"
 	"databasus-backend/internal/modules/notifiers"
 	"databasus-backend/internal/modules/storages"
@@ -37,6 +39,9 @@ type Manager struct {
 	storages                 storages.Module
 	walSegmentRepo           *catalog.WalSegmentRepository
 	historyRepo              *catalog.WalHistoryRepository
+	sourceClusters           *catalog.SourceClusters
+	clusterAdopter           *clusteradoption.Adopter
+	copies                   *catalog.Copies
 	walStreamerRepo          *catalog.WalStreamerRepository
 	walStreamSampleRepo      *catalog.WalStreamSampleRepository
 	notificationSender       notifiers.Module
@@ -51,20 +56,25 @@ type Manager struct {
 	walQueueDir              string
 	chainAlertMinInterval    time.Duration
 	timings                  Timings
+	writeIncidents           *storagewriteincidents.Service
 	mu                       sync.Mutex
 	running                  map[uuid.UUID]*runningStreamer
 	lastChainAlertAt         chainAlertThrottle
 }
 type runningStreamer struct {
 	claimID              uuid.UUID
-	storageGeneration    int64
+	historyGeneration    int64
 	cancel               context.CancelFunc
 	done                 chan struct{}
 	watchDir             string
 	storageID            uuid.UUID
+	configStorageID      uuid.UUID
 	shouldRemoveWatchDir atomic.Bool
 
 	walStreamer *Streamer
+	// startHistoryRepublication runs RepublishMissingHistory in the background under the streamer's
+	// context, at most one run at a time, so a slow source never holds up the reconcile pass.
+	startHistoryRepublication func(logger *slog.Logger)
 }
 
 func (s *Manager) GetLiveState(ctx context.Context,
@@ -87,14 +97,17 @@ func (s *Manager) GetLiveState(ctx context.Context,
 	return &liveState, true
 }
 
-func (s *Manager) GetStreamerCancellation(databaseID uuid.UUID) context.CancelFunc {
+// RestartStreamer stops the running streamer and keeps its queue, so the next reconcile starts one on
+// the current primary storage that uploads the queued WAL. A history reset stops the streamer through
+// the cancellation registry instead, which drops the queue.
+func (s *Manager) RestartStreamer(databaseID uuid.UUID) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	streamer := s.running[databaseID]
-	if streamer == nil {
-		return nil
+	s.mu.Unlock()
+
+	if streamer != nil {
+		streamer.cancel()
 	}
-	return streamer.cancel
 }
 
 func (s *Manager) Start(ctx context.Context) {
@@ -144,7 +157,9 @@ func (s *Manager) reconcile(ctx context.Context) {
 
 		candidates[backupConfig.DatabaseID] = true
 
-		s.ensureStreamerRunning(ctx, logger, backupConfig)
+		if current := s.ensureStreamerRunning(ctx, logger, backupConfig); current != nil {
+			current.startHistoryRepublication(logger)
+		}
 	}
 
 	s.logger.DebugContext(
@@ -158,34 +173,29 @@ func (s *Manager) reconcile(ctx context.Context) {
 	s.heartbeatOwnedStreamers(ctx)
 }
 
+// ensureStreamerRunning returns the streamer that runs for the current primary storage and history,
+// and nil while none does.
 func (s *Manager) ensureStreamerRunning(
 	ctx context.Context,
 	logger *slog.Logger,
 	backupConfig config.PhysicalBackupConfig,
-) {
+) *runningStreamer {
 	s.mu.Lock()
 	running, alreadyRunning := s.running[backupConfig.DatabaseID]
 	s.mu.Unlock()
 
 	if alreadyRunning {
-		if running.storageGeneration != backupConfig.StorageGeneration || running.storageID != *backupConfig.StorageID {
-			running.shouldRemoveWatchDir.Store(true)
-			running.cancel()
+		if restartRunningStreamerIfReplaced(running, backupConfig) {
+			return nil
 		}
-		return
+
+		return running
 	}
 
 	claimID := uuid.New()
 	var claimed bool
 	err := s.transactor.Transaction(ctx, func(ctx context.Context) error {
-		if err := s.configs.CheckStoragePublication(
-			ctx,
-			config.StoragePublication{
-				DatabaseID: backupConfig.DatabaseID,
-				StorageID:  *backupConfig.StorageID,
-				Generation: backupConfig.StorageGeneration,
-			},
-		); err != nil {
+		if err := s.configs.CheckStoragePublication(ctx, getPrimaryPublication(backupConfig)); err != nil {
 			return err
 		}
 		var err error
@@ -203,14 +213,43 @@ func (s *Manager) ensureStreamerRunning(
 	if err != nil {
 		logger.ErrorContext(ctx, "claim failed", slog.Any("error", err))
 
-		return
+		return nil
 	}
 
 	if !claimed {
-		return
+		return nil
 	}
 
-	s.startStreamer(ctx, logger, streamerStart{Config: backupConfig, ClaimID: claimID})
+	return s.startStreamer(ctx, logger, streamerStart{Config: backupConfig, ClaimID: claimID})
+}
+
+// restartRunningStreamerIfReplaced stops a streamer whose primary storage or history is no longer
+// current, and the next reconcile starts one on the current primary storage. The local queue
+// survives a primary storage change, because its WAL continues the same history and the claim key
+// keeps a segment from being committed twice. It goes only with a history reset.
+func restartRunningStreamerIfReplaced(running *runningStreamer, backupConfig config.PhysicalBackupConfig) bool {
+	if running.historyGeneration != backupConfig.HistoryGeneration {
+		running.shouldRemoveWatchDir.Store(true)
+		running.cancel()
+
+		return true
+	}
+
+	if running.configStorageID != backupConfig.Storages[0].ID {
+		running.cancel()
+
+		return true
+	}
+
+	return false
+}
+
+func getPrimaryPublication(backupConfig config.PhysicalBackupConfig) config.StoragePublication {
+	return config.StoragePublication{
+		DatabaseID:      backupConfig.DatabaseID,
+		ConfigStorageID: backupConfig.Storages[0].ID,
+		Generation:      backupConfig.HistoryGeneration,
+	}
 }
 
 type streamerStart struct {
@@ -222,7 +261,7 @@ func (s *Manager) startStreamer(
 	ctx context.Context,
 	logger *slog.Logger,
 	start streamerStart,
-) {
+) *runningStreamer {
 	backupConfig := start.Config
 	claimID := start.ClaimID
 	db, err := s.getDatabase(ctx, backupConfig.DatabaseID)
@@ -230,7 +269,7 @@ func (s *Manager) startStreamer(
 		logger.ErrorContext(ctx, "failed to load database for streamer", slog.Any("error", err))
 		s.releaseClaim(ctx, logger, claimID)
 
-		return
+		return nil
 	}
 
 	connectionSettings, err := s.databases.GetPostgresqlPhysicalConnectionSettings(ctx, db.ID)
@@ -242,22 +281,30 @@ func (s *Manager) startStreamer(
 		)
 		s.releaseClaim(ctx, logger, claimID)
 
-		return
+		return nil
 	}
 
-	storage, err := getStorage(ctx, s.storages, *backupConfig.StorageID)
+	sourceCluster, err := s.sourceClusters.GetCurrent(ctx, db.ID)
+	if err != nil {
+		logger.ErrorContext(ctx, "failed to read the current source cluster", slog.Any("error", err))
+		s.releaseClaim(ctx, logger, claimID)
+
+		return nil
+	}
+
+	storage, err := getStorage(ctx, s.storages, *backupConfig.GetPrimaryStorageID())
 	if err != nil {
 		logger.ErrorContext(ctx, "failed to load storage for streamer", slog.Any("error", err))
 		s.releaseClaim(ctx, logger, claimID)
 
-		return
+		return nil
 	}
 
 	masterKey, ok := s.resolveMasterKey(logger, backupConfig)
 	if !ok {
 		s.releaseClaim(ctx, logger, claimID)
 
-		return
+		return nil
 	}
 
 	tunnelCtx, cancelTunnelOpen := context.WithTimeout(ctx, bastionOpenTimeout)
@@ -268,7 +315,7 @@ func (s *Manager) startStreamer(
 		logger.ErrorContext(ctx, "failed to open ssh tunnel to the source cluster", slog.Any("error", err))
 		s.releaseClaim(ctx, logger, claimID)
 
-		return
+		return nil
 	}
 
 	sourceThroughTunnel := connectionSettings
@@ -278,11 +325,12 @@ func (s *Manager) startStreamer(
 	streamerCtx = logging.With(streamerCtx, slog.Any("database_id", db.ID))
 	done := make(chan struct{})
 	streamer := &runningStreamer{
-		claimID: claimID, storageGeneration: backupConfig.StorageGeneration,
-		cancel:    cancel,
-		done:      done,
-		watchDir:  filepath.Join(s.walQueueDir, db.ID.String()),
-		storageID: storage.ID,
+		claimID: claimID, historyGeneration: backupConfig.HistoryGeneration,
+		cancel:          cancel,
+		done:            done,
+		watchDir:        filepath.Join(s.walQueueDir, db.ID.String()),
+		storageID:       storage.ID,
+		configStorageID: backupConfig.Storages[0].ID,
 	}
 
 	s.taskCancellationRegistry.Register(db.ID, func() {
@@ -293,20 +341,19 @@ func (s *Manager) startStreamer(
 	supervisor := NewStreamer(WalStreamSpec{
 		ClaimID: claimID,
 		Publication: config.PublicationFence{
-			Configs: s.configs,
-			Publication: config.StoragePublication{
-				DatabaseID: backupConfig.DatabaseID,
-				StorageID:  *backupConfig.StorageID,
-				Generation: backupConfig.StorageGeneration,
-			},
+			Configs:     s.configs,
+			Publication: getPrimaryPublication(backupConfig),
 		},
 		Clock:                     s.clock,
 		Transactor:                s.transactor,
 		ClientTools:               pgshared.ClientTools{Root: s.clientToolsDir},
 		DatabaseID:                db.ID,
 		SourceDB:                  sourceThroughTunnel,
+		SourceCluster:             sourceCluster,
+		SourceClusters:            s.sourceClusters,
 		IsBastionReachable:        tunnel.IsBastionReachable,
 		StorageID:                 storage.ID,
+		ConfigStorageID:           backupConfig.Storages[0].ID,
 		FileStore:                 s.storages,
 		Encryption:                catalog.BackupEncryption(backupConfig.Encryption),
 		MasterKey:                 masterKey,
@@ -314,6 +361,7 @@ func (s *Manager) startStreamer(
 		Databases:                 s.databases,
 		WalSegmentRepo:            s.walSegmentRepo,
 		HistoryRepo:               s.historyRepo,
+		Copies:                    s.copies,
 		WalStreamSampleRepo:       s.walStreamSampleRepo,
 		WalStreamerRepo:           s.walStreamerRepo,
 		WatchDirRoot:              s.walQueueDir,
@@ -322,12 +370,28 @@ func (s *Manager) startStreamer(
 		ArchiveStalenessThreshold: s.timings.ArchiveStalenessThreshold,
 		LocalQueuePauseBytes:      s.timings.LocalQueuePauseBytes,
 		OnGapDetected:             s.gapNotifier(ctx, db, backupConfig),
+		WriteIncidents:            s.writeIncidents,
 		OnSlotRebuilt:             s.slotRebuildFullRequester(ctx, logger, db, backupConfig),
 		OnChainAtRisk:             s.chainRiskNotifier(ctx, db, backupConfig),
 		Logger:                    s.logger,
 	})
 
 	streamer.walStreamer = supervisor
+
+	var isRepublishingHistory atomic.Bool
+	streamer.startHistoryRepublication = func(logger *slog.Logger) {
+		if !isRepublishingHistory.CompareAndSwap(false, true) {
+			return
+		}
+
+		s.runs.Go(streamerCtx, "physical_wal_history_republication", func(ctx context.Context) error {
+			defer isRepublishingHistory.Store(false)
+
+			supervisor.RepublishMissingHistory(ctx, logger)
+
+			return nil
+		})
+	}
 
 	s.mu.Lock()
 	s.running[db.ID] = streamer
@@ -336,6 +400,12 @@ func (s *Manager) startStreamer(
 	logger.InfoContext(ctx, "wal streamer started for database", slog.Any("storage_id", streamer.storageID))
 
 	s.runs.Go(streamerCtx, "physical_wal_streamer", func(ctx context.Context) error {
+		var isClusterAdopted bool
+		defer func() {
+			if isClusterAdopted {
+				s.startStreamerOfAdoptedCluster(logger, db.ID)
+			}
+		}()
 		defer finish()
 		defer func() {
 			s.mu.Lock()
@@ -350,7 +420,20 @@ func (s *Manager) startStreamer(
 		defer s.removeWatchDirIfRequested(ctx, logger, streamer)
 
 		runErr := background.RunRecovering(ctx, supervisor.Run)
-		_, isIdentityMismatch := errors.AsType[*pgphysical.SourceIdentityError](runErr)
+		identityErr, isIdentityMismatch := errors.AsType[*pgphysical.SourceIdentityError](runErr)
+		if isIdentityMismatch && s.adoptClusterBehindAddress(ctx, logger, clusteradoption.Adoption{
+			DatabaseID:              db.ID,
+			Source:                  sourceThroughTunnel,
+			ReachedSystemIdentifier: identityErr.ActualSystemIdentifier,
+		}) {
+			isClusterAdopted = true
+			if err := s.walStreamerRepo.MarkStopped(context.WithoutCancel(ctx), claimID); err != nil {
+				logger.ErrorContext(ctx, "failed to record stopped wal streamer", slog.Any("error", err))
+			}
+
+			return nil
+		}
+
 		if isIdentityMismatch {
 			if err := s.walStreamerRepo.MarkIdentityMismatch(
 				context.WithoutCancel(ctx),
@@ -385,6 +468,45 @@ func (s *Manager) startStreamer(
 		}
 		return nil
 	})
+
+	return streamer
+}
+
+// adoptClusterBehindAddress reports whether the cluster that failed the session's identity check became
+// the database's source cluster. The session has stopped, so the adoption gets a context of its own.
+func (s *Manager) adoptClusterBehindAddress(
+	ctx context.Context,
+	logger *slog.Logger,
+	adoption clusteradoption.Adoption,
+) bool {
+	adoptionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), clusterAdoptionTimeout)
+	defer cancel()
+
+	result, err := s.clusterAdopter.AdoptIfMajorChanged(adoptionCtx, adoption)
+	if err != nil {
+		logger.ErrorContext(ctx, "failed to check the cluster behind the address for adoption", slog.Any("error", err))
+
+		return false
+	}
+
+	return result.Outcome == clusteradoption.OutcomeAdopted
+}
+
+// startStreamerOfAdoptedCluster starts the session of the adopted cluster at once instead of at the
+// next reconcile, so WAL written right after an upgrade is not left waiting in the source's slot.
+func (s *Manager) startStreamerOfAdoptedCluster(logger *slog.Logger, databaseID uuid.UUID) {
+	backupConfig, err := s.configs.GetPhysicalBackupConfig(s.appCtx, databaseID)
+	if err != nil {
+		logger.ErrorContext(s.appCtx, "failed to read the backup config of the adopted cluster", slog.Any("error", err))
+
+		return
+	}
+
+	if !backupConfig.IsWalStreamingExpected() {
+		return
+	}
+
+	s.ensureStreamerRunning(s.appCtx, logger, backupConfig)
 }
 
 func (s *Manager) resolveMasterKey(
@@ -426,14 +548,7 @@ func (s *Manager) slotRebuildFullRequester(
 ) func(context.Context, string) error {
 	return func(_ context.Context, reason string) error {
 		if err := s.transactor.Transaction(ctx, func(ctx context.Context) error {
-			if err := s.configs.CheckStoragePublication(
-				ctx,
-				config.StoragePublication{
-					DatabaseID: backupConfig.DatabaseID,
-					StorageID:  *backupConfig.StorageID,
-					Generation: backupConfig.StorageGeneration,
-				},
-			); err != nil {
+			if err := s.configs.CheckStoragePublication(ctx, getPrimaryPublication(backupConfig)); err != nil {
 				return err
 			}
 			return s.configs.RequestFullBackup(ctx, backupConfig.DatabaseID)
@@ -644,6 +759,7 @@ func getStorage(ctx context.Context, module storages.Module, storageID uuid.UUID
 
 const (
 	bastionOpenTimeout           = 30 * time.Second
+	clusterAdoptionTimeout       = time.Minute
 	streamerStopTimeout          = 30 * time.Second
 	defaultChainAlertMinInterval = 15 * time.Minute
 )

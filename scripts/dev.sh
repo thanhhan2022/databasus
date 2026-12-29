@@ -2,7 +2,6 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-source "$root/scripts/fedora.sh"
 
 readonly backend_port=4005
 readonly test_fixtures=(test-logical-postgres-16)
@@ -44,19 +43,36 @@ free_backend_port() {
     done
 }
 
-[[ -f "$root/.env" ]] || {
-    echo "$root/.env is missing, copy .env.example to .env" >&2
-    exit 1
+# Every checkout's backend uses the one dev database, which keeps secrets encrypted with the master
+# key and lists backup files of the local storage. Both live in the data directory, so a directory
+# per checkout would leave each backend unable to decrypt or read what another one wrote.
+link_shared_data_directory() {
+    local shared_data_directory="${XDG_DATA_HOME:-$HOME/.local/share}/databasus/dev-data"
+    local checkout_data_directory="$root/databasus-data"
+
+    [[ "$(readlink "$checkout_data_directory" 2>/dev/null)" == "$shared_data_directory" ]] && return 0
+
+    mkdir -p "$(dirname "$shared_data_directory")"
+    if [[ -d "$checkout_data_directory" && ! -L "$checkout_data_directory" ]]; then
+        if [[ -e "$shared_data_directory" ]]; then
+            echo "Both $checkout_data_directory and the shared $shared_data_directory exist." >&2
+            echo "Keep the one whose master key encrypted the dev database and remove the other." >&2
+            exit 1
+        fi
+        echo "moving $checkout_data_directory to the shared $shared_data_directory"
+        mv "$checkout_data_directory" "$shared_data_directory"
+    fi
+
+    mkdir -p "$shared_data_directory"
+    ln -sfn "$shared_data_directory" "$checkout_data_directory"
 }
 
-apply_libedit_shim
+link_shared_data_directory
 
 trap stop_services EXIT
 docker compose -f "$root/docker-compose.yml" up -d "${own_services[@]}" "${test_fixtures[@]}"
 timeout 60 bash -c 'until docker exec backend-db pg_isready -U postgres >/dev/null; do sleep 2; done'
 
-pnpm --dir "$root/frontend" install --frozen-lockfile
-pnpm --dir "$root/website" install --frozen-lockfile
 stop_stale_backend_watchers
 free_backend_port
 

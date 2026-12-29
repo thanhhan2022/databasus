@@ -25,6 +25,7 @@ const config: ApiComponents['schemas']['HealthcheckConfig'] = {
   intervalMinutes: 17,
   failedAttemptsBeforeUnavailable: 3,
   attemptRetentionDays: 7,
+  shouldConfirmEnabling: false,
 };
 const secondDatabaseConfig = { ...config, databaseId: SECOND_DATABASE_ID, intervalMinutes: 29 };
 const ANSWER_OUTCOMES = [
@@ -151,7 +152,7 @@ describe('ShowHealthcheckConfigComponent', () => {
     async ({ buildAnswer }) => {
       const loadCall = vi.spyOn(healthcheckConfigApi, 'getHealthcheckConfig');
       const heldLoad = createPendingApiResponse();
-      activateSession({ token: 'first-token', userId: 'first-user' });
+      activateSession({ userId: 'first-user' });
       mockServer.use(http.get(firstDatabasePath, () => heldLoad.response));
 
       renderScreen(<ShowHealthcheckConfigComponent databaseId={FIRST_DATABASE_ID} />);

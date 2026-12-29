@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,9 +16,8 @@ import (
 	"databasus-backend/internal/lib/testwait"
 )
 
-//nolint:tparallel // The subtests share one source server.
+// Keep parallel restores off the server while measuring the shutdown cutoff.
 func TestTimescaleRestoreShutdown(t *testing.T) {
-	t.Parallel()
 	endpoint := containers.StartTimescaleDB(t, timescaledbImage)
 	for _, scenario := range []struct {
 		name                     string
@@ -112,19 +110,15 @@ func TestTimescaleRestoreForcedShutdown(t *testing.T) {
 		backup := tm.BackUp(t, database.Id, apiclient.BackupEncryptionNONE)
 
 		var backupFileName string
-		tm.App.QuerySQL(t, &backupFileName, "SELECT file_name FROM backups_logical WHERE id = ?", backup.Id)
-		backupPath := tm.App.GetLocalStorageFilePath(backupFileName)
-		require.NoError(t, os.Remove(backupPath))
-		require.NoError(t, syscall.Mkfifo(backupPath, 0o600))
-
-		// A real FIFO keeps the storage read blocked even after the restore context ends.
-		archive, err := os.OpenFile(backupPath, os.O_RDWR, 0o600)
-		require.NoError(t, err)
-		defer func() { _ = archive.Close() }()
-
+		tm.App.QuerySQL(
+			t,
+			&backupFileName,
+			"SELECT file_name FROM backups_logical_copies WHERE backup_id = ? ORDER BY created_at LIMIT 1",
+			backup.Id,
+		)
 		targetName, _ := server.createRestoreDatabase(t, "forced_cleanup_target")
-		process := startTimescaleServer(t, tm.App.GetServerConfig())
-		client := apiclient.New(t, process.URL, apiclient.WithSessionToken(tm.Owner.Token))
+		process := startTimescaleServer(t, tm.App.GetServerConfig(), backupFileName)
+		client := apiclient.New(t, process.URL, apiclient.WithSessionCookie(tm.Owner.Token))
 
 		response, err := client.StartRestoreWithResponse(t.Context(), apiclient.RestoreStart{
 			BackupId: backup.Id, Target: toPostgresqlRestoreTarget(t, server.newTarget(targetName)),
@@ -136,6 +130,19 @@ func TestTimescaleRestoreForcedShutdown(t *testing.T) {
 			if !isTimescaleTargetRestoring(t, server, targetName) {
 				return fmt.Errorf("restoring mode is not enabled")
 			}
+			return nil
+		})
+		// The archive read starts with pg_restore. A stop that arrives before the read actually blocks
+		// ends the restore cleanly, so the drain would finish and nothing would remain to recover.
+		testwait.Until(t, "pg_restore reads the blocked archive", func(context.Context) error {
+			if !process.HasDescendant(t, "pg_restore") {
+				return fmt.Errorf("pg_restore has not started")
+			}
+
+			if _, statErr := os.Stat(process.blockedMarkerPath); statErr != nil {
+				return fmt.Errorf("archive read is not blocked yet: %w", statErr)
+			}
+
 			return nil
 		})
 

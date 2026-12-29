@@ -21,8 +21,12 @@ func TestPostgresProxy(t *testing.T) {
 
 	authority, err := NewTestCertificateAuthority()
 	require.NoError(t, err)
+	ipAddresses := []string{loopbackIP}
+	if bindIP := getContainerBindIP().String(); bindIP != loopbackIP {
+		ipAddresses = append(ipAddresses, bindIP)
+	}
 	certificate, err := authority.IssueServerCertificate(
-		ServerCertificateSpec{DNSNames: []string{"localhost"}, IPAddresses: []string{loopbackIP}},
+		ServerCertificateSpec{DNSNames: []string{"localhost"}, IPAddresses: ipAddresses},
 	)
 	require.NoError(t, err)
 	source := StartPhysicalPostgres(t, "postgres:17", WithServerCertificate(certificate))
@@ -126,7 +130,7 @@ func TestPostgresProxy(t *testing.T) {
 		t.Parallel()
 
 		proxy := StartPostgresProxy(t, source, WithProxyTLS(authority, certificate))
-		gate := proxy.HoldTransfer(t)
+		gate := proxy.HoldTransfer(t, SlowestPostgresTransferRate)
 		connection := connectThroughProxy(t, proxyConnection{Proxy: proxy, Authority: authority, IsReplication: true})
 		connection.Frontend().SendQuery(&pgproto3.Query{String: "BASE_BACKUP (CHECKPOINT 'fast')"})
 		require.NoError(t, connection.Frontend().Flush())

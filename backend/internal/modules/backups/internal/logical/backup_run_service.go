@@ -1,13 +1,14 @@
 package logical
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
+	"slices"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/lib/pq"
 
 	"databasus-backend/internal/modules/backups/internal/config"
 	"databasus-backend/internal/modules/backups/internal/pipeline"
@@ -16,24 +17,12 @@ import (
 	"databasus-backend/internal/modules/storages"
 )
 
-// metadataWriteTimeout bounds the sidecar's write, which runs after the dump on a context of its own:
-// the expensive part is done, so a cancel arriving now no longer fails the backup.
-const metadataWriteTimeout = 30 * time.Second
-
 const logicalBackupProgressInterval = 5 * time.Second
 
-// backupMetadata is the sidecar next to the backup file, which lets the recovery of a storage
-// without Databasus decrypt the file.
-type backupMetadata struct {
-	BackupID       string            `json:"backupId"`
-	EncryptionSalt *string           `json:"encryptionSalt"`
-	EncryptionIV   *string           `json:"encryptionIV"`
-	Encryption     config.Encryption `json:"encryption"`
-}
-
-// runBackup dumps the database, writes the sidecar and publishes the backup, then sends the
+// runBackup dumps the database and publishes the backup, then sends the
 // notification and publishes BackupCompleted. Every exit writes the backup's terminal state.
 func (s *Service) runBackup(runCtx context.Context, backup LogicalBackup, backupDatabase databases.Database) {
+	runCtx = storages.WithPrimaryWrites(runCtx)
 	startedAt := s.clock.Now()
 
 	// A stop must not cut this read short: without the config a failure cannot send its notification,
@@ -45,12 +34,19 @@ func (s *Service) runBackup(runCtx context.Context, backup LogicalBackup, backup
 		return
 	}
 
+	primaryCopy, hasPrimaryCopy := backup.getPrimaryCopy()
+	if !hasPrimaryCopy {
+		s.failBackup(runCtx, backup, backupDatabase, &backupConfig, startedAt, errPrimaryCopyMissing)
+
+		return
+	}
+
 	result, err := s.pipeline.RunBackup(runCtx, pipeline.BackupSpec{
 		BackupID:     backup.ID,
 		DatabaseID:   backup.DatabaseID,
 		DatabaseType: backupDatabase.Type,
-		StorageID:    backup.StorageID,
-		FileName:     backup.FileName,
+		StorageID:    primaryCopy.StorageID,
+		FileName:     primaryCopy.FileName,
 		IsEncrypted:  backupConfig.Encryption == config.EncryptionEncrypted,
 		OnProgress: func(storedSizeMb float64) {
 			s.recordProgress(runCtx, backup, storedSizeMb, startedAt)
@@ -104,9 +100,9 @@ func (s *Service) recordProgress(
 	}
 }
 
-// publishBackup writes the sidecar, then spends the write receipts, marks the backup completed and
-// records the success on the database in one transaction. A database deleted while the backup ran
-// fails the publication instead of keeping the backup's row.
+// The receipt, the completion, the planned copies and the success on the database commit in one
+// transaction. A database deleted while the backup ran fails the publication instead
+// of keeping the backup's row.
 func (s *Service) publishBackup(
 	runCtx context.Context,
 	backup LogicalBackup,
@@ -117,8 +113,10 @@ func (s *Service) publishBackup(
 	completedBackup.Status = StatusCompleted
 	completedBackup.BackupSizeMb = result.StoredSizeMb
 	completedBackup.BackupRawDbSizeMb = result.RawDatabaseSizeMb
+	completedBackup.BackupLargestIndexSizesMb = pq.Float64Array(result.LargestIndexSizesMb)
 	completedBackup.BackupDurationMs = s.getDurationMs(startedAt)
 	completedBackup.TimescaledbVersion = result.TimescaledbVersion
+	completedBackup.DatabaseVersion = result.DatabaseVersion
 
 	if result.EncryptionHeader != nil {
 		completedBackup.Encryption = config.EncryptionEncrypted
@@ -126,26 +124,28 @@ func (s *Service) publishBackup(
 		completedBackup.EncryptionIV = &result.EncryptionHeader.Nonce
 	}
 
-	metadataReceipt, err := s.writeMetadataFile(runCtx, completedBackup)
-	if err != nil {
-		return LogicalBackup{}, err
-	}
+	err := s.transactor.Transaction(context.WithoutCancel(runCtx), func(ctx context.Context) error {
+		backupConfig, err := s.configs.LockAndGetLogicalBackupConfig(ctx, completedBackup.DatabaseID)
+		if err != nil {
+			return err
+		}
 
-	err = s.transactor.Transaction(context.WithoutCancel(runCtx), func(ctx context.Context) error {
-		err := s.storages.ConfirmFileWrites(ctx, []storages.WriteReceipt{result.Receipt, metadataReceipt})
+		err = s.storages.ConfirmFileWrites(ctx, []storages.WriteReceipt{result.Receipt})
 		if err != nil {
 			return err
 		}
 
 		isCompleted, err := s.repository.complete(ctx, completion{
-			backupID:           completedBackup.ID,
-			sizeMb:             completedBackup.BackupSizeMb,
-			rawDatabaseSizeMb:  completedBackup.BackupRawDbSizeMb,
-			durationMs:         completedBackup.BackupDurationMs,
-			encryption:         completedBackup.Encryption,
-			encryptionSalt:     completedBackup.EncryptionSalt,
-			encryptionIV:       completedBackup.EncryptionIV,
-			timescaledbVersion: completedBackup.TimescaledbVersion,
+			backupID:            completedBackup.ID,
+			sizeMb:              completedBackup.BackupSizeMb,
+			rawDatabaseSizeMb:   completedBackup.BackupRawDbSizeMb,
+			largestIndexSizesMb: completedBackup.BackupLargestIndexSizesMb,
+			durationMs:          completedBackup.BackupDurationMs,
+			encryption:          completedBackup.Encryption,
+			encryptionSalt:      completedBackup.EncryptionSalt,
+			encryptionIV:        completedBackup.EncryptionIV,
+			timescaledbVersion:  completedBackup.TimescaledbVersion,
+			databaseVersion:     completedBackup.DatabaseVersion,
 		})
 		if err != nil {
 			return err
@@ -155,39 +155,59 @@ func (s *Service) publishBackup(
 			return errBackupNoLongerRunning
 		}
 
-		return s.databases.RecordBackupSuccess(ctx, completedBackup.DatabaseID, s.clock.Now().UTC())
+		now := s.clock.Now().UTC()
+
+		completedBackup.Copies, err = s.storeCopiesOfCompletedBackup(ctx, completedBackup, backupConfig, now)
+		if err != nil {
+			return err
+		}
+
+		return s.databases.RecordBackupSuccess(ctx, completedBackup.DatabaseID, now)
 	})
 	if err != nil {
 		return LogicalBackup{}, err
 	}
 
+	s.wakeCopyDelivery()
+
 	return completedBackup, nil
 }
 
-func (s *Service) writeMetadataFile(runCtx context.Context, backup LogicalBackup) (storages.WriteReceipt, error) {
-	metadataJSON, err := json.Marshal(backupMetadata{
-		BackupID:       backup.ID.String(),
-		EncryptionSalt: backup.EncryptionSalt,
-		EncryptionIV:   backup.EncryptionIV,
-		Encryption:     backup.Encryption,
-	})
-	if err != nil {
-		return storages.WriteReceipt{}, fmt.Errorf("marshal the backup metadata: %w", err)
+// The caller holds the config's lock, which a save of the list takes too,
+// so the save either commits first and is seen here, or waits and sees the planned copies.
+func (s *Service) storeCopiesOfCompletedBackup(
+	ctx context.Context,
+	completedBackup LogicalBackup,
+	backupConfig config.LogicalBackupConfig,
+	now time.Time,
+) ([]BackupCopy, error) {
+	if err := s.copies.storePrimary(ctx, completedBackup.ID, now); err != nil {
+		return nil, err
 	}
 
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(runCtx), metadataWriteTimeout)
-	defer cancel()
-
-	receipt, err := s.storages.WriteFile(
-		writeCtx,
-		storages.StoredFileReference{StorageID: backup.StorageID, FileName: backup.FileName + metadataSuffix},
-		bytes.NewReader(metadataJSON),
-	)
-	if err != nil {
-		return storages.WriteReceipt{}, fmt.Errorf("save the backup metadata file: %w", err)
+	copies := make([]BackupCopy, 0, len(backupConfig.Storages))
+	for _, backupCopy := range completedBackup.Copies {
+		backupCopy.Status = CopyStatusStored
+		backupCopy.StoredAt = &now
+		copies = append(copies, backupCopy)
 	}
 
-	return receipt, nil
+	var plannedCopies []BackupCopy
+	for _, configStorage := range backupConfig.Storages {
+		if slices.ContainsFunc(copies, func(backupCopy BackupCopy) bool {
+			return backupCopy.StorageID == configStorage.StorageID
+		}) {
+			continue
+		}
+
+		plannedCopies = append(plannedCopies, newPlannedCopy(completedBackup.ID, configStorage, now))
+	}
+
+	if err := s.copies.insert(ctx, plannedCopies); err != nil {
+		return nil, err
+	}
+
+	return append(copies, plannedCopies...), nil
 }
 
 // failBackup records the failure on the database and on the backup, discards the backup's files and
@@ -221,9 +241,10 @@ func (s *Service) failBackup(
 		return
 	}
 
+	notificationMessage := s.describeFailureForNotification(ctx, cause)
 	failedBackup := backup
 	failedBackup.Status = StatusFailed
-	failedBackup.FailMessage = &failMessage
+	failedBackup.FailMessage = &notificationMessage
 
 	s.notifyBackupOutcome(ctx, failedBackup, backupDatabase, *backupConfig, config.NotificationTriggerBackupFailed)
 }
@@ -241,9 +262,7 @@ func (s *Service) cancelBackup(runCtx context.Context, backup LogicalBackup, sta
 	}
 }
 
-// endBackupAndDiscardFiles writes the terminal state and requests the deletion of the files the
-// attempt may have written in one transaction. A backup that is no longer running keeps its state
-// and its files.
+// One transaction, so a failed or cancelled backup has no copies. A backup that is no longer running keeps its state and its files.
 func (s *Service) endBackupAndDiscardFiles(
 	ctx context.Context,
 	backup LogicalBackup,
@@ -255,8 +274,21 @@ func (s *Service) endBackupAndDiscardFiles(
 			return err
 		}
 
-		return s.requestFileDeletions(ctx, []LogicalBackup{backup})
+		return s.discardCopiesOfEndedBackups(ctx, []uuid.UUID{backup.ID})
 	})
+}
+
+func (s *Service) discardCopiesOfEndedBackups(ctx context.Context, backupIDs []uuid.UUID) error {
+	discardedCopies, err := s.copies.deleteByBackupIDs(ctx, backupIDs)
+	if err != nil {
+		return err
+	}
+
+	if len(discardedCopies) == 0 {
+		return nil
+	}
+
+	return s.storages.RequestFileDeletions(ctx, getStoredFilesOfCopies(discardedCopies))
 }
 
 func (s *Service) publishBackupCompleted(ctx context.Context, backup LogicalBackup) {

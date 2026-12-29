@@ -20,7 +20,9 @@ import (
 	"databasus-backend/internal/lib/logging"
 	"databasus-backend/internal/modules/backups/internal/config"
 	"databasus-backend/internal/modules/backups/internal/physical/catalog"
+	"databasus-backend/internal/modules/backups/internal/physical/clusteradoption"
 	"databasus-backend/internal/modules/backups/internal/runcontext"
+	"databasus-backend/internal/modules/backups/internal/storagewriteincidents"
 	"databasus-backend/internal/modules/databases"
 	"databasus-backend/internal/modules/notifiers"
 	"databasus-backend/internal/modules/storages"
@@ -28,13 +30,16 @@ import (
 )
 
 type Backuper struct {
+	privateTempDir           string
 	liveRunsMutex            sync.Mutex
 	liveDatabaseIDs          map[uuid.UUID]struct{}
 	lifecycle                *catalog.BackupLifecycle
+	sourceClusters           *catalog.SourceClusters
 	databases                databases.Module
 	workspaceService         workspaces.Module
 	backupRepo               *catalog.BackupRepository
 	historyRepo              *catalog.WalHistoryRepository
+	copies                   *catalog.Copies
 	configs                  *config.Service
 	storages                 storages.Module
 	notificationSender       notifiers.Module
@@ -46,6 +51,8 @@ type Backuper struct {
 	transactor               *database.Transactor
 	clientTools              pgshared.ClientTools
 	runs                     *background.Group
+	writeIncidents           *storagewriteincidents.Service
+	clusterAdopter           *clusteradoption.Adopter
 	appCtx                   context.Context
 }
 
@@ -68,8 +75,20 @@ func (b *Backuper) MakeBackup(ctx context.Context, backupID uuid.UUID, isCallNot
 	}
 
 	ctx = logging.With(ctx, slog.Any("database_id", backup.DatabaseID))
+
+	attemptCopy, isFound, err := b.copies.Backups.FindAttemptByBackupID(context.WithoutCancel(ctx), backupID)
+	if err != nil {
+		b.logger.ErrorContext(ctx, "failed to look up the copy the physical backup writes", slog.Any("error", err))
+		b.finalizeAsError(ctx, backup, catalog.BackupErrorPgBasebackupFailed, err.Error())
+		return
+	}
+	if !isFound {
+		b.finalizeAsError(ctx, backup, catalog.BackupErrorStorageUploadFailed, "the backup has no copy to write")
+		return
+	}
+
 	if err := background.RunRecovering(ctx, func(ctx context.Context) error {
-		b.runBackup(ctx, backupRunOptions{Backup: backup, IsCallNotifier: isCallNotifier})
+		b.runBackup(ctx, backupRunOptions{Backup: backup, AttemptCopy: attemptCopy, IsCallNotifier: isCallNotifier})
 		return nil
 	}); err != nil {
 		b.finalizeAsError(ctx, backup, catalog.BackupErrorPgBasebackupFailed, err.Error())
@@ -126,11 +145,14 @@ func (b *Backuper) getDatabase(ctx context.Context, databaseID uuid.UUID) (datab
 	return listedDatabases[0], nil
 }
 
+// openBackupContext opens the storage the attempt writes, which was primary when the backup started.
 func (b *Backuper) openBackupContext(
 	ctx context.Context,
 	logger *slog.Logger,
-	databaseID uuid.UUID,
+	attemptCopy *catalog.BackupCopy,
+	backup *catalog.Backup,
 ) (*backupContext, bool) {
+	databaseID := backup.DatabaseID
 	logger = logger.With(slog.Any("database_id", databaseID))
 
 	cfg, err := b.configs.GetPhysicalBackupConfig(ctx, databaseID)
@@ -140,7 +162,7 @@ func (b *Backuper) openBackupContext(
 		return nil, false
 	}
 
-	if cfg.StorageID == nil {
+	if cfg.GetPrimaryStorageID() == nil {
 		logger.ErrorContext(ctx, "physical backup config has no storage id")
 
 		return nil, false
@@ -164,7 +186,16 @@ func (b *Backuper) openBackupContext(
 		return nil, false
 	}
 
-	storage, err := getStorage(ctx, b.storages, *cfg.StorageID)
+	sourceCluster, err := b.sourceClusters.GetByID(ctx, backup.SourceClusterID)
+	if err != nil {
+		logger.ErrorContext(ctx, "failed to read the source cluster of the backup", slog.Any("error", err))
+
+		return nil, false
+	}
+
+	connectionSettings = withSourceClusterIdentity(connectionSettings, sourceCluster)
+
+	storage, err := getStorage(ctx, b.storages, attemptCopy.StorageID)
 	if err != nil {
 		logger.ErrorContext(ctx, "failed to fetch storage", slog.Any("error", err))
 
@@ -199,18 +230,53 @@ func (b *Backuper) openBackupContext(
 	}, true
 }
 
+// withSourceClusterIdentity makes the backup expect the cluster its row belongs to. An adoption that
+// commits after the row was stamped rewrites the saved identity, and the preflight must then refuse
+// the attempt rather than record the new cluster's backup under the closed one.
+func withSourceClusterIdentity(
+	settings databases.PostgresqlPhysicalConnectionSettings,
+	sourceCluster *catalog.SourceCluster,
+) databases.PostgresqlPhysicalConnectionSettings {
+	if sourceCluster.SystemIdentifier != nil {
+		settings.SystemIdentifier = sourceCluster.SystemIdentifier
+	}
+
+	settings.Version = sourceCluster.PostgresqlVersion
+
+	return settings
+}
+
+// isParentChainBroken tells a parent the chain can never use again from a lookup that may succeed on a
+// later run, such as a failed database query.
+func isParentChainBroken(resolveErr error) bool {
+	return errors.Is(resolveErr, errParentBackupMissing) || errors.Is(resolveErr, errParentManifestNotStored)
+}
+
+// resolveParentManifest lists the manifests of the parent's stored copies in the order of the storage
+// list, then the copies outside it, so the INCR reads the first one that opens.
 func (b *Backuper) resolveParentManifest(ctx context.Context, backup *catalog.Backup) (ParentManifestRef, error) {
 	parent, _, err := b.backupRepo.FindByID(ctx, *backup.ParentBackupID)
 	if err != nil {
 		return ParentManifestRef{}, fmt.Errorf("look up parent backup: %w", err)
 	}
-	if parent == nil || parent.ManifestFileName == nil || parent.StopLSN == nil {
-		return ParentManifestRef{}, errors.New("parent backup missing or has no manifest_file_name / stop_lsn")
+	if parent == nil || parent.StopLSN == nil {
+		return ParentManifestRef{}, errParentBackupMissing
 	}
+
+	copiesByBackup, err := b.copies.Backups.FindStoredByBackupIDs(ctx, []uuid.UUID{parent.ID})
+	if err != nil {
+		return ParentManifestRef{}, fmt.Errorf("look up the copies of the parent backup: %w", err)
+	}
+
+	manifestFiles := catalog.GetManifestFiles(copiesByBackup[parent.ID])
+	if len(manifestFiles) == 0 {
+		return ParentManifestRef{}, errParentManifestNotStored
+	}
+
 	return ParentManifestRef{
-		BackupID: parent.ID, FileName: *parent.ManifestFileName,
-		Encryption: parent.Encryption, Salt: derefString(parent.ManifestEncryptionSalt),
-		IV: derefString(parent.ManifestEncryptionIV), StopLSN: *parent.StopLSN,
+		BackupID: parent.ID, Files: manifestFiles, Encryption: parent.Encryption,
+		Salt: derefString(parent.ManifestEncryptionSalt), IV: derefString(parent.ManifestEncryptionIV),
+		StopLSN: *parent.StopLSN,
 	}, nil
 }
 
@@ -238,9 +304,6 @@ func (b *Backuper) persistResult(
 	backupResult Result,
 	rawSizeMb *float64,
 ) error {
-	if backupResult.FileName == "" {
-		backupResult.FileName = derefString(backup.FileName)
-	}
 	backup.Status = backupResult.Status
 	backup.ErrorReason = backupResult.ErrorReason
 	backup.FailMessage = nilOrPtr(backupResult.ErrorMessage)
@@ -257,7 +320,6 @@ func (b *Backuper) persistResult(
 		backup.EncryptionIV = nilOrPtr(backupResult.EncryptionIV)
 
 		backup.Compression = backupResult.Compression
-		backup.ManifestFileName = nilOrPtr(backupResult.ManifestFileName)
 		backup.ManifestEncryptionSalt = nilOrPtr(backupResult.ManifestEncryptionSalt)
 		backup.ManifestEncryptionIV = nilOrPtr(backupResult.ManifestEncryptionIV)
 	}
@@ -267,11 +329,6 @@ func (b *Backuper) persistResult(
 		completedAt = b.clock.Now()
 	}
 	backup.CompletedAt = &completedAt
-
-	backup.FileName = nilOrPtr(backupResult.FileName)
-	if backup.ManifestFileName == nil {
-		backup.ManifestFileName = nilOrPtr(backupResult.ManifestFileName)
-	}
 
 	var err error
 	var isChanged bool
@@ -349,11 +406,9 @@ func (b *Backuper) finalizeWithStatus(
 	backupResult := classifyShutdown(
 		ctx,
 		Result{
-			Status:           status,
-			ErrorReason:      &reason,
-			ErrorMessage:     message,
-			FileName:         derefString(backup.FileName),
-			ManifestFileName: derefString(backup.ManifestFileName),
+			Status:       status,
+			ErrorReason:  &reason,
+			ErrorMessage: message,
 		},
 	)
 
@@ -388,7 +443,7 @@ func (b *Backuper) sendBackupNotification(
 		db,
 		backup,
 		backupResult,
-		b.workspaceService,
+		notificationNameSources{Workspaces: b.workspaceService, Storages: b.storages},
 	)
 	if notificationType == "" {
 		return
@@ -422,10 +477,10 @@ func classifyBackupNotification(
 	db databases.Database,
 	backup *catalog.Backup,
 	backupResult Result,
-	workspaceService workspaces.Module,
+	services notificationNameSources,
 ) (config.NotificationTrigger, string, string) {
 	workspaceName := "unknown"
-	if listedWorkspaces, err := workspaceService.GetWorkspaces(
+	if listedWorkspaces, err := services.Workspaces.GetWorkspaces(
 		ctx,
 		[]uuid.UUID{db.WorkspaceID},
 	); err == nil &&
@@ -435,12 +490,49 @@ func classifyBackupNotification(
 
 	return classifyBackupNotificationSpec(
 		backupNotificationSpec{
-			Database:      db,
-			WorkspaceName: workspaceName,
-			BackupResult:  backupResult,
-			Backup:        backup,
+			Database:           db,
+			WorkspaceName:      workspaceName,
+			BackupResult:       backupResult,
+			Backup:             backup,
+			FailedStorageNames: getFailedStorageNames(ctx, backupResult.StorageFailure, services.Storages),
 		},
 	)
+}
+
+type notificationNameSources struct {
+	Workspaces workspaces.Module
+	Storages   storages.Module
+}
+
+// getFailedStorageNames falls back to the storage's ID when its name cannot be read, so the
+// notification still says which storage failed.
+func getFailedStorageNames(
+	ctx context.Context,
+	storageFailure *StorageFailure,
+	storageService storages.Module,
+) []string {
+	if storageFailure == nil {
+		return nil
+	}
+
+	storageNames := make(map[uuid.UUID]string, len(storageFailure.StorageIDs))
+	if foundStorages, err := storageService.GetStorages(ctx, storageFailure.StorageIDs); err == nil {
+		for _, foundStorage := range foundStorages {
+			storageNames[foundStorage.ID] = foundStorage.Name
+		}
+	}
+
+	failedStorageNames := make([]string, 0, len(storageFailure.StorageIDs))
+	for _, storageID := range storageFailure.StorageIDs {
+		storageName, isFound := storageNames[storageID]
+		if !isFound {
+			storageName = storageID.String()
+		}
+
+		failedStorageNames = append(failedStorageNames, storageName)
+	}
+
+	return failedStorageNames
 }
 
 func reasonOrEmpty(r *catalog.BackupErrorReason) string {

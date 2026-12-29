@@ -21,7 +21,7 @@ const (
 	CNPGDatabase        = "testdb"
 	cnpgClusterName     = "source"
 	cnpgRouteName       = "source-route"
-	cnpgStartupLimit    = 5 * time.Minute
+	cnpgStartupLimit    = 10 * time.Minute
 )
 
 type CNPGClusterSpec struct {
@@ -95,7 +95,11 @@ func (cluster *CNPGCluster) RequireReady(t *testing.T) {
 
 	testwait.Within(cnpgStartupLimit).
 		Until(t, "CloudNativePG reports a healthy cluster", func(ctx context.Context) error {
-			status := cluster.getStatus(ctx, t)
+			status, err := cluster.getStatus(ctx)
+			if err != nil {
+				return err
+			}
+
 			if status.Phase != "Cluster in healthy state" || status.ReadyInstances != 2 ||
 				status.CurrentPrimary == "" || status.CurrentPrimary != status.TargetPrimary {
 				return fmt.Errorf("cluster status %+v", status)
@@ -215,7 +219,8 @@ func (cluster *CNPGCluster) getClusterManifest(image string) map[string]any {
 			}},
 			"postgresql": map[string]any{
 				"parameters": map[string]string{
-					"summarize_wal": "on",
+					"summarize_wal":          "on",
+					"max_slot_wal_keep_size": DefaultSlotWalLimit,
 					// CloudNativePG's default of 512MB would hide slot loss within a scenario's WAL.
 					"wal_keep_size": "64MB",
 					"max_wal_size":  "256MB",
@@ -269,18 +274,22 @@ type cnpgStatus struct {
 	ReadyInstances int    `json:"readyInstances"`
 }
 
-func (cluster *CNPGCluster) getStatus(ctx context.Context, t *testing.T) cnpgStatus {
-	t.Helper()
-
+// getStatus returns the kubectl error instead of failing the test, so a wait retries an API server
+// that a loaded host answers slowly.
+func (cluster *CNPGCluster) getStatus(ctx context.Context) (cnpgStatus, error) {
 	output, err := cluster.K3s.Kubectl(ctx, KubectlCommand{Arguments: []string{
 		"-n", cluster.Namespace, "get", "cluster", cnpgClusterName, "-o", "jsonpath={.status}",
 	}})
-	require.NoError(t, err)
+	if err != nil {
+		return cnpgStatus{}, err
+	}
 
 	var status cnpgStatus
-	require.NoError(t, json.Unmarshal(output, &status))
+	if err := json.Unmarshal(output, &status); err != nil {
+		return cnpgStatus{}, fmt.Errorf("decode the CloudNativePG cluster status: %w", err)
+	}
 
-	return status
+	return status, nil
 }
 
 func (cluster *CNPGCluster) apply(t *testing.T, manifest map[string]any) {
@@ -309,7 +318,8 @@ func (cluster *CNPGCluster) kubectl(t *testing.T, arguments ...string) string {
 func (cluster *CNPGCluster) delete(t *testing.T) {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), cnpgStartupLimit)
+	cleanupLimit := cluster.K3s.GetCleanupLimit()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), cleanupLimit)
 	defer cancel()
 
 	if t.Failed() {
@@ -320,7 +330,7 @@ func (cluster *CNPGCluster) delete(t *testing.T) {
 	}
 
 	_, err := cluster.K3s.Kubectl(ctx, KubectlCommand{Arguments: []string{
-		"delete", "namespace", cluster.Namespace, "--wait=true", "--timeout=" + cnpgStartupLimit.String(),
+		"delete", "namespace", cluster.Namespace, "--wait=true", "--timeout=" + cleanupLimit.String(),
 	}})
 	if err != nil {
 		t.Errorf("delete CloudNativePG namespace %s: %v", cluster.Namespace, err)

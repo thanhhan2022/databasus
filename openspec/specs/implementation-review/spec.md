@@ -8,7 +8,7 @@ Reviews the finished implementation of an OpenSpec change as a whole, so that bu
 
 ### Requirement: The full implementation review starts after a change is implemented
 
-The hook that runs when the agent finishes a turn SHALL start the full implementation review when all of these hold: every task of an active change is checked, the working tree changed during this turn, and its state differs from the last state the same review client and review profile accepted for this change. The accepted state SHALL be stored per review client, review profile and change, and SHALL remain reusable across sessions of the same review client and review profile. The full implementation review MUST NOT start while a task is unchecked, in a turn that left the working tree unchanged, or in a turn whose request carries an OpenSpec planning command. Archived changes are not reviewed.
+The hook that runs when the agent finishes a turn SHALL start the full implementation review when all of these hold: every task of an active change is checked, the change itself was edited during this turn, and its scoped state differs from the last state the same review profile accepted for this change. The accepted state SHALL be stored per review profile and change, and SHALL remain reusable across sessions of the same review profile. The full implementation review MUST NOT start while a task is unchecked, in a turn that left the working tree unchanged, or in a turn whose request carries an OpenSpec planning command. Archived changes are not reviewed.
 
 #### Scenario: The agent checks the last task
 
@@ -27,26 +27,31 @@ The hook that runs when the agent finishes a turn SHALL start the full implement
 
 #### Scenario: New session after acceptance
 
-- **WHEN** the full implementation review accepted a change in one session, and another session of the same review client and review profile finishes with a working tree matching that accepted state but differing from its own request snapshot
+- **WHEN** the full implementation review accepted a change in one session, and another session with the same review profile finishes with a change matching that accepted state but differing from its own request snapshot
 - **THEN** the full implementation review does not start again because the stored acceptance matches the current state
 
 #### Scenario: Edit after acceptance
 
-- **WHEN** after an accepted review the agent changes files and finishes the turn
+- **WHEN** after an accepted review the agent edits a file belonging to that change and finishes the turn
 - **THEN** the full implementation review starts again
 
-#### Scenario: Another client's acceptance does not suppress review
+#### Scenario: Another review profile's acceptance does not suppress review
 
-- **WHEN** one client's eligible implementation review sees a working tree changed since its request snapshot that another client accepted
-- **THEN** it starts its own full review because the stored acceptance belongs to a different review client
+- **WHEN** an eligible implementation review runs with a different model, variant or prompt/schema digest from the stored acceptance
+- **THEN** it starts its own full review because the stored acceptance belongs to a different review profile
+
+#### Scenario: Another change moves forward
+
+- **WHEN** a completed change remains active and a later request edits only an unrelated change
+- **THEN** the completed change receives no new full review and its recorded findings and acceptance stay intact
 
 ### Requirement: Verification precedes AI review
 
-The implementing agent SHALL run the relevant formatters, linters and tests before finishing the implementation turn that starts review. The implementation review hook SHALL run only read-only AI reviewers and SHALL NOT run linters, formatters, builds, hook tests or change verification commands. It SHALL validate the format of the change verification section without executing its commands. Reviewer prompts MUST NOT claim that review ran checks or that those checks passed; reviewers SHALL assess verification claims against the available evidence.
+The implementing agent SHALL run the relevant formatters, linters and tests before finishing the implementation turn that starts review. The implementation review hook SHALL run only read-only AI reviewers and SHALL NOT run linters, formatters, builds, hook tests or the tests the change's test plan selects. It SHALL validate the format of the change's test plan without running anything it selects. Reviewer prompts MUST NOT claim that review ran checks or that those checks passed; reviewers SHALL assess verification claims against the available evidence.
 
 #### Scenario: A change names package tests
 
-- **WHEN** implementation review starts for a change whose verification section contains `mise run test`
+- **WHEN** implementation review starts for a change whose test plan selects backend packages
 - **THEN** the hook starts AI reviewers without running those tests or any module linter
 
 #### Scenario: The hooks changed
@@ -59,142 +64,40 @@ The implementing agent SHALL run the relevant formatters, linters and tests befo
 - **WHEN** a reviewer receives an implementation review prompt
 - **THEN** the prompt requires checking the agent's verification evidence and does not assert that review ran or passed checks
 
-### Requirement: What the full implementation review checks
-
-The full implementation review SHALL run several read-only reviewers in parallel: one per delta spec of the change, one for documentation and the task list, one for tests, and one for architecture. The delta spec reviewer SHALL find the code and the test for every requirement and scenario, check that the test actually proves the scenario, check the design decisions against the code, and look for bugs. The documentation reviewer SHALL check that everything each task states was done, including its verification, and that documentation agrees with itself and with the code. The documentation reviewer SHALL also check edits to agent instructions made by the change against the requirement "What belongs in agent instructions" of the `agent-instructions` capability.
-
-The tests reviewer SHALL check every test the change added or changed against the repository's testing skill and the testing rules of the module docs: the test fails without the behavior it pins, a bug fix has a test that reproduces the bug, the cases the module doc asks for are covered, the test waits for a condition instead of a fixed pause, and it cleans up its data. The tests reviewer SHALL also check that the change verification commands run the tests of every backend package and verification agent package outside the end-to-end ones, and of every frontend test file, the change added or changed tests in, and that a change adding or changing scenarios of the browser end-to-end suite names `mise run e2e:browser`. It SHALL also check that a task changing tests in `backend/internal/agent/e2e`, `backend/internal/modules/backups/e2e` or `backend/e2e/upgrade`, the verification agent's code or the `Dockerfile` names the command that repeats those tests, and that no section or task verification runs `mise run test-full`. Tests that no allowed command form runs, such as the hook tests, SHALL name an explicit verification command in their task instead of this section.
-
-The architecture reviewer SHALL check all code that belongs to the change, including parts committed or written in earlier requests, against the architecture document and the architecture rules of the module docs: layer direction, module boundaries, roles of files inside a module, data ownership and migrations. It SHALL report a violation that appears only when several edits of the change are read together, such as an import added in one request and used across a module boundary in another. When the change edits an HTTP contract file in the backend contracts, the architecture reviewer SHALL also check the edit against the repository's API design skill and report each broken rule as an `architecture` finding. All backend code belonging to the change SHALL be checked against the architecture rules, without an exemption for code predating the documented layout. For frontend changes, the architecture reviewer SHALL read the frontend architecture section of the architecture document and the applicable module conventions, including the rules for placement, composition, import direction and public APIs. Existing migration findings SHALL be accepted only when individually recorded in the finite baseline; a new or multiplied violation SHALL still be reported.
-
-#### Scenario: A scenario without a test
-
-- **WHEN** a delta spec scenario has no test, or its test passes without the described behavior
-- **THEN** the reviewer returns a `missing_test` finding with the path to the test or code
-
-#### Scenario: Documentation lags behind
-
-- **WHEN** the change adds an environment variable and the configuration documentation does not mention it
-- **THEN** the documentation reviewer returns a `docs` finding
-
-#### Scenario: The change retells a document in AGENTS.md
-
-- **WHEN** the change adds a list of a module doc's sections to the root agent instructions
-- **THEN** the documentation reviewer returns a `docs` finding that suggests naming the doc's topic instead
-
-#### Scenario: The change adds a rule to AGENTS.md
-
-- **WHEN** the change adds a rule to the root agent instructions that changes agent behavior and is written nowhere else
-- **THEN** the documentation reviewer returns no finding under the instruction content criterion
-
-#### Scenario: A change with two delta specs
-
-- **WHEN** the full implementation review starts for a change with two delta specs
-- **THEN** the hook starts five reviewers in parallel: one per delta spec, one for documentation and tasks, one for tests, and one for architecture
-
-#### Scenario: A boundary violation spread over two requests
-
-- **WHEN** one request of the change adds a dependency on another module's internal package and a later request calls it from a service
-- **THEN** the architecture reviewer returns an `architecture` finding that names both paths and the rule in the architecture document
-
-#### Scenario: Old code that keeps its structure
-
-- **WHEN** a changed backend production file violates the documented layout, including in a directory that previously had a migration exemption
-- **THEN** the architecture reviewer returns an `architecture` finding naming the file and the rule
-
-#### Scenario: A frontend violation is still reported
-
-- **WHEN** the change makes a frontend slice import another slice of the same layer
-- **THEN** the architecture reviewer returns an `architecture` finding
-
-#### Scenario: A contract edit that breaks an API rule
-
-- **WHEN** the change adds an operation to the user API contract whose error responses do not use the error format the API design skill requires
-- **THEN** the architecture reviewer returns an `architecture` finding that names the rule of the API design skill
-
-#### Scenario: A test that waits with a fixed pause
-
-- **WHEN** a test the change added sleeps for a fixed time before checking that a backup finished
-- **THEN** the tests reviewer returns a finding that asks to wait for the condition instead
-
-#### Scenario: A bug fix without a reproducing test
-
-- **WHEN** a change fixes a bug and no test it added or changed fails on the code before the fix
-- **THEN** the tests reviewer returns a `missing_test` finding
-
-#### Scenario: Changed tests outside the verification commands
-
-- **WHEN** the change adds tests to a backend package outside the end-to-end ones that none of its change verification commands runs
-- **THEN** the tests reviewer returns a `missing_test` finding that names the package
-
-#### Scenario: Changed browser scenarios outside the verification commands
-
-- **WHEN** the change adds or changes a browser end-to-end scenario and its change verification commands leave out `mise run e2e:browser`
-- **THEN** the tests reviewer returns a `missing_test` finding that names the scenario
-
-#### Scenario: Changed end-to-end tests without their command
-
-- **WHEN** a task changes tests in `backend/internal/agent/e2e`, `backend/internal/modules/backups/e2e` or `backend/e2e/upgrade`, the verification agent's code or the `Dockerfile`, and its verification names no command that repeats those tests
-- **THEN** the tests reviewer returns a `missing_test` finding that names the task
-
-#### Scenario: A verification that runs the whole test set
-
-- **WHEN** the "Change verification" section or a task's verification runs `mise run test-full`
-- **THEN** the tests reviewer returns a `missing_test` finding that asks for the specific commands instead
-
-#### Scenario: A task that builds the command
-
-- **WHEN** a task names `mise run test-full` as something it adds or edits, and its verification runs another command
-- **THEN** the tests reviewer returns no finding for naming it
-
-#### Scenario: A change with only hook tests
-
-- **WHEN** the change adds tests only to the hook tests and has no "Change verification" section
-- **THEN** the tests reviewer returns no finding about the missing section when the task names an explicit command for the agent to run those tests
-
-#### Scenario: Frontend architecture has an authoritative document
-
-- **WHEN** a frontend plan or implementation changes a slice boundary or screen composition
-- **THEN** the architecture reviewer reads the frontend section of the architecture document and the applicable module conventions
-- **AND** it reports any contradiction, including a violation authorized only by an overly broad migration exception
-
 ### Requirement: Full review models
 
-The review client SHALL be selected by the review-hook-launch capability. In Claude Code, full implementation and proposal reviewers SHALL run on Opus with `medium` effort, and quick checks SHALL run on Opus with `low` effort. In Codex, full implementation and proposal reviewers SHALL use the developer's configured Codex model with `high` reasoning effort, and quick checks SHALL use that model with `medium` reasoning effort. Full-review repeats SHALL use the same client and review profile for full reviews as their initial review. Quick checks include the plan, necessity, diff, architecture and code-shape gates wherever the client supports that gate. Review tooling MUST NOT require the other client to be installed or authenticated.
+The review plugin SHALL select the reviewer model without hardcoding a provider or model. Model priority SHALL be: explicit override (`--model`, `DATABASUS_REVIEW_MODEL`, or user `agents.reviewer.model`) → active session model → OpenCode default model. The plugin SHALL inspect available `variants` for the selected model in `ctx.model.list()` and choose `low` (`low` → `minimal` → current/default) for quick checks (plan, necessity, diff, architecture, code-shape, documentation and interface) and `medium` (`medium` → `high` → current/default) for full implementation and proposal reviews. Repeats SHALL keep the same review profile.
 
-#### Scenario: Full review in Claude Code
+#### Scenario: Full review uses session model with medium variant
 
-- **WHEN** the full implementation review starts from Claude Code
-- **THEN** its reviewers run in Claude Code on Opus with `medium` effort
+- **WHEN** the full implementation review starts in a session whose model supports `low` and `medium` variants
+- **THEN** its reviewers run on that model with the `medium` variant
 
-#### Scenario: Quick check in Claude Code
+#### Scenario: Quick check uses session model with low variant
 
-- **WHEN** a supported quick check starts from Claude Code
-- **THEN** its reviewer runs in Claude Code on Opus with `low` effort
+- **WHEN** a quick check starts in a session whose model supports `low` and `medium` variants
+- **THEN** its reviewer runs on that model with the `low` variant
 
-#### Scenario: Full review in Codex
+#### Scenario: Model lacks low or medium variant
 
-- **WHEN** the full implementation review starts from Codex
-- **THEN** its reviewers run in Codex on the configured model with `high` reasoning effort
+- **WHEN** a model only exposes `none` and `high` variants
+- **THEN** quick checks fall back to the current/default variant and full reviews fall back to `high`
 
-#### Scenario: Quick check in Codex
+#### Scenario: Explicit model override
 
-- **WHEN** a supported quick check starts from Codex
-- **THEN** its reviewer runs in Codex on the configured model with `medium` reasoning effort
-
-#### Scenario: A Codex implementation needs fixes
-
-- **WHEN** a full implementation review in Codex returns a blocking finding and the agent fixes it
-- **THEN** the repeat review runs in Codex with `high` reasoning effort and the existing repeat limit and summary behavior apply
+- **WHEN** the user runs `mise run review --model provider/model#high`
+- **THEN** the review uses the specified model and variant
 
 ### Requirement: Which findings block the turn
 
-A reviewer SHALL return findings, each with a category (`bug`, `spec_mismatch`, `missing_test`, `architecture`, `docs`, `minor`), a path and a description. The hook SHALL block the turn when at least one finding is not `minor`, and pass the agent every finding with `minor` marked optional. The block text SHALL require the agent to resolve every finding without asking the user: fix the code or, when the implementation is right, the change's delta spec; for an `architecture` finding, move the code to follow `docs/architecture.md`, or change `docs/architecture.md` in the same change when the rule itself is wrong. The block text SHALL also require the agent to finish the turn again with one short line about its fixes that names every rejected finding with the reason, and to leave the summary for the user until the review accepts the change. With no findings or only `minor` ones, the review SHALL count as accepted. When the review accepts the change, the hook SHALL block the turn once and ask the agent to write the user the full summary of the change. The summary SHALL open by saying that the automatic review passed and accepted the change in its current state, because the agent's reply before the review could not know the outcome. It SHALL then give what was done for the change's tasks, which decisions were made, which checks passed, which `minor` findings were left, and the next step, and SHALL end with a short list of what the review made the agent fix. The hook SHALL pass the `minor` findings in that request.
+A reviewer SHALL return each finding with a category, path and description. A blocker SHALL identify the approved requirement or applicable rule, a concrete scenario and a material consequence attributable to the change. The categories `minor` and `comment` are optional. A pre-existing issue outside the change's impact (`baseline`) and a change to the agreed scope (`scope`) SHALL be advisory and reported separately. The user decides scope findings.
+
+The hook SHALL block on verified in-scope findings, including `test_design` for unjustified test coupling and `simplify` for a materially simpler equivalent implementation, and request a short reply covering fixes and rejected findings. Reviewer failures SHALL prevent acceptance and be reported separately from findings. Upon acceptance the hook SHALL request a full summary once. The summary SHALL open with acceptance and describe the result, decisions, checks, outstanding advice and next step. Omit review history as specified in agent-workflow.
 
 #### Scenario: Accepted at the first review
 
-- **WHEN** every finding is `minor` or there are none, and no earlier review in this request blocked the turn
-- **THEN** the state is stored as accepted, and the hook blocks the turn once and asks the agent for a summary that opens with the accepted review and lists the `minor` findings
+- **WHEN** every finding is advisory or there are none, and no earlier review in this request blocked the turn
+- **THEN** the state is stored as accepted, and the hook blocks the turn once and asks the agent for a summary that opens with the accepted review and lists the advisory findings
 
 #### Scenario: Only minor findings
 
@@ -204,7 +107,7 @@ A reviewer SHALL return findings, each with a category (`bug`, `spec_mismatch`, 
 #### Scenario: Accepted after fixes
 
 - **WHEN** a repeat review accepts a change the previous review blocked
-- **THEN** the hook blocks the turn once and asks the agent for the full summary of the change that ends with a short list of the review's fixes, and the next turn without edits is not blocked
+- **THEN** the hook blocks the turn once and asks the agent for the same final-state summary as on first acceptance, without listing resolved findings or fixes, and the next turn without edits is not blocked
 
 #### Scenario: A bug is found
 
@@ -216,52 +119,78 @@ A reviewer SHALL return findings, each with a category (`bug`, `spec_mismatch`, 
 - **WHEN** a reviewer returns an `architecture` finding
 - **THEN** the turn is blocked, and the block text tells the agent to move the code or to change `docs/architecture.md` in the same change
 
+#### Scenario: An interface finding
+
+- **WHEN** a reviewer returns an `interface` finding
+- **THEN** the turn is blocked, and the block text tells the agent to simplify the interface and to update the delta spec and the screen sketch that describe the old interface
+
 #### Scenario: The reviewer cannot run
 
 - **WHEN** the reviewer process crashes or times out
 - **THEN** the review is not accepted and the agent gets the failure reason
 
+#### Scenario: An agent receives a test design or simplification blocker
+
+- **WHEN** a full review returns `test_design` or `simplify`
+- **THEN** the hook directs the agent to fix the issue within the agreed behavior and retain regression coverage or explain why the finding is false
+- **AND** manual full review reports the same blockers and exits with code 1
+
 ### Requirement: Repeat review after fixes
 
-After a blocked full review the next run SHALL check the previous findings and the files changed after that review, not the whole change again. The repeat SHALL run on the same models. There SHALL be at most 15 repeats per user request, after which the hook SHALL stop the agent and show the remaining findings.
+After a blocked full review the next run SHALL check the previous findings and the files changed after that review, not the whole change again. The repeat SHALL run on the same models. The hook SHALL stop and display the remaining blockers or reviewer failures after two consecutive repeats without progress or 15 repeats in total per request. Moving past a validation stage counts as progress. During AI review, progress means fewer blockers or affected changes with unavailable reviewers in total.
 
 #### Scenario: Findings are fixed
 
 - **WHEN** the agent fixed every finding of the previous review and finishes the turn
 - **THEN** the repeat review checks the previous findings and the new edits and accepts the change
 
+#### Scenario: An unavailable reviewer recovers while another becomes unavailable
+
+- **WHEN** one previously unavailable reviewer returns a result and a different reviewer cannot run
+- **THEN** the hook retains each unavailable reviewer's last confirmed blockers and counts the recovery as progress if the combined total of blockers and affected changes with unavailable reviewers has not increased
+
 #### Scenario: Repeat limit
 
-- **WHEN** the 15th repeat within one user request blocks the turn again
+- **WHEN** two consecutive repeats within one user request do not reduce the remaining blockers or reviewer failures
 - **THEN** the hook stops the agent and shows the remaining findings, says that the edits stay in the working tree without being accepted, and names `mise run review` for running the review again
 
 ### Requirement: The whole review runs by hand
 
-The repository SHALL have a command, `mise run review [<change>] [--client <codex|claude>]`, that runs the review a finished change gets from the hooks without a hook event, as a fallback when hooks did not run or another review is needed. The client SHALL be selected by the review-hook-launch capability. It SHALL run only AI reviewers: the quick checks `diff`, `architecture` and `code-shape` over the working tree, `code-shape` only when a code file changed, and the full implementation review of the named change, or of every active change whose tasks are all checked. Quick and full reviewers SHALL share one parallel pool with at most six reviewers running at a time; full reviewers MUST NOT wait for all quick reviewers to finish. The command MUST NOT run linting, tests or builds. Verification is the implementing agent's preceding step, and manual review is not a routine extra step after the automatic hooks. The full review SHALL run even when the selected client and review profile accepted this state. When an earlier review stored findings for the same client, review profile and change, the full review SHALL be the repeat over those findings, as in the hook; otherwise it SHALL start from scratch. The command SHALL read no hook payload, report the selected client, print every finding and a closing verdict, and exit with code 0 when everything accepted the change, 1 when something did not or a reviewer could not run, and 2 when there is nothing to review or client selection is invalid. It SHALL store the full review's outcome per change and selected review profile like the hook does, so the next turn of that agent repeats review over those findings. The command SHALL run through the launcher of the hooks; when the launcher cannot start it, the command SHALL print the reason and exit with a non-zero code instead of answering with a stop message for the agent.
+The repository SHALL have a command, `mise run review [<change>] [--model <provider/model[#variant]>]`, that runs the review a finished change gets from the plugin without an idle event, as a fallback when automatic review did not run or another review is needed. The command SHALL restrict every check to the scoped patch of the named completed change or, without a name, each completed active change. Include correctness, architecture, applicable code shape, relevant documentation and interface checks. Eligible quick and full reviewers SHALL run concurrently without a fixed limit on the number of active reviewers. The command MUST NOT run linting, tests or builds. Verification is the implementing agent's preceding step, and manual review is not a routine extra step after automatic review. The full review SHALL run even when the review profile already accepted this state. When an earlier review stored findings for the same review profile and change, the full review SHALL be the repeat over those findings; otherwise it SHALL start from scratch. The command SHALL print the resolved model, every finding and a closing verdict, and exit with code 0 when everything accepted the change, 1 when something did not or a reviewer could not run, and 2 when there is nothing to review. It SHALL store the full review's outcome per change and review profile like automatic review does, so the next turn repeats review over those findings.
 
 #### Scenario: Everything accepts
 
 - **WHEN** the user runs manual review with an implemented change and every reviewer accepts
-- **THEN** the command reports its client, prints that review accepted the change in its current state and exits with code 0
+- **THEN** the command reports the resolved model, prints that review accepted the change in its current state and exits with code 0
 
 #### Scenario: Parallel manual review
 
 - **WHEN** manual review includes quick reviewers and full implementation reviewers
-- **THEN** both kinds run concurrently in the same pool without a separate quick-review phase
+- **THEN** both kinds run concurrently without a separate quick-review phase or a fixed concurrency cap
+
+#### Scenario: Manual review of a frontend change
+
+- **WHEN** the selected change’s scoped patch includes a frontend component edit, even if already committed
+- **THEN** the report includes the interface decision
+
+#### Scenario: Manual review without interface files
+
+- **WHEN** the selected change’s scoped patch contains no interface component, style sheet or dictionary change, even if another change has pending UI edits
+- **THEN** no interface review runs for the selected change and the report explains that it has no relevant interface edits
 
 #### Scenario: Verification already ran
 
-- **WHEN** the implementing agent completed linting and tests and starts manual review because a hook did not run
+- **WHEN** the implementing agent completed linting and tests and starts manual review
 - **THEN** the command starts AI reviewers without repeating linting, tests or builds
 
 #### Scenario: A finding to fix
 
 - **WHEN** a manual reviewer returns a `bug` finding and the agent then fixes it and finishes its turn
-- **THEN** the command prints the finding and exits with code 1, and the same client's automatic review repeats over the finding
+- **THEN** the command prints the finding and exits with code 1, and automatic review repeats over the finding
 
 #### Scenario: A run after the fixes
 
-- **WHEN** manual review stored findings, the agent fixed them and manual review runs again with the same client and review profile
+- **WHEN** manual review stored findings, the agent fixed them and manual review runs again with the same review profile
 - **THEN** the full review repeats over those findings and the files changed since
 
 #### Scenario: Nothing to review
@@ -269,25 +198,10 @@ The repository SHALL have a command, `mise run review [<change>] [--client <code
 - **WHEN** no active change has every task checked, or the named change does not exist
 - **THEN** the command says so, runs no reviewer and exits with code 2
 
-#### Scenario: A Codex-only manual run
+#### Scenario: Reviewer cannot run
 
-- **WHEN** Codex runs manual review without an explicit client option and Claude Code is not installed
-- **THEN** all quick and full reviewers run in Codex with their corresponding review profiles
-
-#### Scenario: A Claude-only manual run
-
-- **WHEN** Claude Code runs manual review without an explicit client option and Codex is not installed
-- **THEN** all quick and full reviewers run in Claude Code with their corresponding review profiles
-
-#### Scenario: Selected reviewer cannot run
-
-- **WHEN** a selected reviewer crashes, cannot authenticate or times out during manual review
-- **THEN** the command reports the reason, exits with code 1 and does not start the other client
-
-#### Scenario: Manual review has no valid client selection
-
-- **WHEN** manual review runs without a client option or agent declaration, or with an invalid selected client value
-- **THEN** it explains the accepted client options, starts no reviewer and exits with code 2
+- **WHEN** a reviewer fails or times out during manual review
+- **THEN** the command reports the reason and exits with code 1
 
 ### Requirement: The necessity check does not interfere with fixes
 
@@ -300,76 +214,248 @@ While a change has an unaccepted full implementation review, the necessity check
 
 ### Requirement: The full review ends within the hook timeout
 
-The full implementation review SHALL work within a time budget that ends before the hook timeout of the client configuration, with a margin for the hook's own Git, OpenSpec and file work. A reviewer SHALL start only when the budget still holds its whole time limit. A reviewer that cannot start for that reason SHALL count as a reviewer that could not run: the review is not accepted, and the agent gets the reason. The hook MUST NOT be killed by the client timeout without a message.
+Full review SHALL reserve time for Git, OpenSpec, file operations and reporting before the client timeout. Start all eligible reviewers concurrently without a cap. A reviewer whose full time limit no longer fits counts as unavailable. Block acceptance and report the reason before the client times out.
 
 #### Scenario: Too many reviewers for the budget
 
-- **WHEN** a change has so many delta specs that a third wave of reviewers would not fit in the remaining budget
-- **THEN** the reviewers of that wave do not start, the turn is blocked, and the agent gets the reason that the review time budget ran out
+- **WHEN** the remaining budget cannot accommodate a reviewer's time limit
+- **THEN** the reviewer does not start and the hook blocks the turn with the budget exhaustion reason
 
 #### Scenario: Two waves of reviewers
 
-- **WHEN** the change needs two waves of reviewers and their time limits fit the review budget
-- **THEN** both waves run and the hook answers before the client timeout
+- **WHEN** the budget allows every eligible reviewer to start
+- **THEN** all eligible reviewers run concurrently
 
-### Requirement: Change verification commands the hook accepts
+### Requirement: Test plan selections the hook accepts
 
-The change verification commands SHALL be the lines of the first code block fenced as `sh` under the "Change verification" heading of the change's task list. A block fenced as `bash`, `shell` or without a language does not count. Empty lines and comment lines are skipped. The hook SHALL accept only these command forms:
+The hook SHALL accept only the selector forms of the `change-test-plans` capability in a change's test plan, and parse them without running them. A missing plan, an empty selection, `none` beside another selector, an unknown form, a path outside its module or a selector that capability forbids SHALL block the turn with the reason and the allowed forms before any reviewer starts.
 
-- the routine local tests: exactly `mise run test`, with no further arguments, which the agent runs from the repository root;
-- isolated frontend browser tests: exactly `pnpm --dir frontend test:browser --project=ui`, with no additional arguments;
-- the browser end-to-end suite: exactly `mise run e2e:browser`, with no further arguments, which the agent runs from the repository root.
+#### Scenario: Accepted selectors
 
-The implementing agent SHALL run these commands before review. The hook SHALL parse them only to validate the section and MUST NOT execute them. A line that is not one of the allowed forms, a section without a closed `sh` block, and a block without commands SHALL each block the turn with the reason and the list of allowed forms. No reviewer starts in that case.
+- **WHEN** the selection holds `backend ./internal/modules/notifiers/...`, `frontend src/features/edit-notifier -t 'shows the error'` and `suite e2e-browser`
+- **THEN** the hook accepts the format and runs none of them
 
-#### Scenario: The full run in the block
+#### Scenario: A plan that selects nothing
 
-- **WHEN** the change verification block contains `mise run test`
-- **THEN** the hook accepts the command format without running the tests
+- **WHEN** the selection holds only `none`
+- **THEN** the hook accepts the format
 
 #### Scenario: A shell operator
 
-- **WHEN** a line reads `mise run test && rm -rf /tmp/x`
-- **THEN** the turn is blocked with the reason that the line does not match the form, and nothing runs
+- **WHEN** a selector reads `backend ./internal/lib/... && rm -rf /tmp/x`
+- **THEN** the turn is blocked with the reason that the selector does not match its form, and nothing runs
 
-#### Scenario: The full run with an argument
+#### Scenario: A path outside the module
 
-- **WHEN** a block contains `mise run test ./x`
-- **THEN** the turn is blocked with the reason that the line does not match the form, and nothing runs
+- **WHEN** a selector reads `backend ../frontend` or `frontend ../backend`
+- **THEN** the turn is blocked with the reason that the path leaves its module, and nothing runs
 
-#### Scenario: A removed narrow command
+#### Scenario: The whole module or tree
 
-- **WHEN** a block contains `mise run agent:test`, `pnpm --dir frontend test` or `mise run backend:test-group physical-api-1-of-3`
-- **THEN** the turn is blocked with the reason that the command is not allowed and the list of allowed forms, and nothing runs
+- **WHEN** a selector reads `backend ./...`, `backend ./internal/...`, `frontend src` or `frontend src/features`
+- **THEN** the turn is blocked with the reason that a plan never selects the whole test set
 
-#### Scenario: The old command form
+#### Scenario: The upgrade test as a package
 
-- **WHEN** a block contains `mise run backend:test-package ./internal/features/intervals/...`
-- **THEN** the turn is blocked with the reason that the command is not allowed and the list of allowed forms, and nothing runs
+- **WHEN** a selector reads `backend ./e2e/upgrade` or `backend ./e2e/...`
+- **THEN** the turn is blocked with the reason that the upgrade test runs as `suite upgrade`
 
-#### Scenario: The isolated browser UI command
+#### Scenario: A change without a test plan
 
-- **WHEN** the verification block contains exactly `pnpm --dir frontend test:browser --project=ui`
-- **THEN** the hook accepts the command format without executing the browser runner
-- **AND** the implementing agent remains responsible for running the declared tests and providing verification evidence
+- **WHEN** a change whose tasks are all checked has no `tests.md`
+- **THEN** the turn is blocked with the reason that the test plan is missing, and no reviewer starts
 
-#### Scenario: The isolated real-API browser command
+#### Scenario: An empty selection
 
-- **WHEN** the verification block contains exactly `mise run e2e:browser`
-- **THEN** the hook accepts the command format without executing the suite
-- **AND** the implementing agent remains responsible for running the declared tests and providing verification evidence
+- **WHEN** the `tests` block under "Selection" holds no selector
+- **THEN** the turn is blocked with the reason and the allowed forms
 
-#### Scenario: An unbounded browser command
+#### Scenario: Nothing beside something
 
-- **WHEN** the block omits the browser project, selects a project other than `ui`, adds arguments or uses a different package script
-- **THEN** the hook rejects the command before any reviewer starts
+- **WHEN** the selection holds `none` and `suite scripts`
+- **THEN** the turn is blocked with the reason that `none` must be the only line
 
-#### Scenario: The removed browser project
+#### Scenario: An unknown suite or a command
 
-- **WHEN** the block contains `pnpm --dir frontend test:browser --project=e2e`
-- **THEN** the hook rejects the command before any reviewer starts
+- **WHEN** a selector reads `suite test` or `mise run test`
+- **THEN** the turn is blocked with the reason and the list of allowed forms and suite names
 
-#### Scenario: The end-to-end command with an argument
+#### Scenario: A block with another fence
 
-- **WHEN** the block contains `mise run e2e:browser ./x`
-- **THEN** the hook rejects the command before any reviewer starts
+- **WHEN** the selection is fenced as `sh` instead of `tests`
+- **THEN** the turn is blocked with the reason that the plan has no selection
+
+### Requirement: Tests survive equivalent implementations
+
+The tests reviewer SHALL examine changed tests, setup, assertions and the helpers they rely on. For each `test_design` blocker it SHALL name the affected test, the relevant contract, a concrete refactor that would break the test or an unjustified bypass of that contract, the consequence and a feasible alternative preserving coverage. Missing evidence of behavior remains a `missing_test` finding.
+
+#### Scenario: A test pins an incidental call count
+
+- **WHEN** a retry test requires exactly seven page requests even though an equivalent scan could finish in fewer requests
+- **THEN** the reviewer returns `test_design` and proposes checking recovery and the resulting inventory while retaining the interruption
+
+#### Scenario: The order itself protects data
+
+- **WHEN** the contract requires all data versions to disappear before a marker can be removed
+- **THEN** checking this order at the storage boundary produces no test design finding
+
+#### Scenario: A helper hides unnecessary SQL
+
+- **WHEN** an assertion reads private columns through a helper and the same result is available through the supported interface
+- **THEN** the reviewer returns `test_design` and names the test, helper, observable result and available interface
+
+#### Scenario: A state is otherwise unreachable
+
+- **WHEN** a test uses a database operation to reproduce an interruption that the supported interface cannot induce
+- **THEN** the reviewer allows that setup and still checks whether the outcome is observable at the intended boundary
+
+#### Scenario: A test copies the implementation
+
+- **WHEN** the test derives its expected result by calling the same implementation under test and would pass with the behavior removed
+- **THEN** the reviewer returns `missing_test` and proposes independent evidence of the outcome
+
+#### Scenario: A test replaces a project service
+
+- **WHEN** a module test replaces a project service with a mock and only verifies calls to it despite an available integration fixture
+- **THEN** the tests reviewer returns a blocking `test_design` finding identifying the unsupported mock, the behavior it bypasses and the real integration fixture that exercises that behavior
+- **AND** an allowed simulation of an external failure alone does not justify a blocker
+
+### Requirement: Reuse existing scenarios when reviewing unit tests
+
+For each added or changed unit test, the test simplification reviewer SHALL check whether an integration or E2E scenario already catches the same regression under the same conditions or could do so with a focused assertion. When a unit test pins an implementation detail, the tests reviewer SHALL also look for such a scenario. Reviewers recommending reuse SHALL name the test and the existing or proposed assertion.
+
+#### Scenario: An existing E2E test can replace a check of private state
+
+- **WHEN** a unit test inspects a private checkpoint to verify recovery and an E2E test already restarts the worker after the same interruption
+- **THEN** the tests reviewer names that E2E test in the `test_design` finding and proposes checking the recovered files there
+
+#### Scenario: A unit test duplicates an integration scenario
+
+- **WHEN** a unit test builds a separate fixture to check a conflict that an existing API test already triggers and verifies under the same conditions
+- **THEN** the reviewer cites the API test and its conflict assertion and recommends removing the duplicate if doing so materially reduces maintenance
+
+#### Scenario: An E2E test can cover only the successful case
+
+- **WHEN** an E2E test exercises a successful restore and cannot reliably trigger the failure a unit test covers
+- **THEN** the reviewer keeps the failure case
+
+### Requirement: Test adequacy and total change size
+
+Reviewers SHALL NOT block on test volume or ratio alone. The overall change budget SHALL count handwritten tests, drivers and fixtures on the same basis as implementation. Splitting work MUST preserve the evidence for each agreed outcome.
+
+#### Scenario: Necessary tests exceed the change budget
+- **WHEN** a feature consists of 501 lines of necessary test coverage
+- **THEN** the reviewer recommends splitting by outcome and accepts a justified change without demanding deletion based on the number of test lines alone
+
+### Requirement: Full review coverage
+Parallel read-only review SHALL trace every delta requirement and scenario to behavior, check code against the design and report reachable defects. Related checks may share a reviewer. Each receives common rules and only its assignments, including repeat guidance for completed roles on partial retry. A quick check counts only for decisions whose scope and evidence it fully covers.
+
+#### Scenario: An earlier edit remains unverified
+- **WHEN** a quick check covers the latest edit but an earlier commit omits the second delta's promised behavior
+- **THEN** full review reports the missing behavior
+
+### Requirement: Task and documentation evidence
+Review SHALL verify each task and its claimed checks, compare documentation with the code and other documents, and apply the agent-instructions content rules to instruction edits.
+
+#### Scenario: A new configuration option
+- **WHEN** implementation adds an environment variable that configuration documentation omits
+- **THEN** report `docs` identifying the omission
+
+### Requirement: Evidence for each outcome
+The tests reviewer SHALL assess every scenario and credit existing assertions, shared journeys and justified one-time checks under the testing guide. Bug fixes require a reproducing test. For a coverage gap, `missing_test` SHALL locate the test or code, identify a regression that would escape and propose the smallest assertion to catch it.
+
+#### Scenario: A low-impact failure permits safe retry
+- **WHEN** a documented experiment adequately checks that risk and no permanent regression check is required
+- **THEN** accept it without requiring a fixture
+
+#### Scenario: A bug already has a reproduction
+- **WHEN** an existing test fails for the reported reason before the fix and passes afterward
+- **THEN** credit it without requiring a duplicate
+- **AND** if no test reproduces the defect, report `missing_test` even with a one-time experiment
+
+### Requirement: Verification matches the actual patch
+Review SHALL check added and changed tests against the testing skill and module rules, including sensitivity to regressions, required cases, condition waits and cleanup. Apply `change-test-plans` to the actual diff. Report `missing_test` for omitted areas or changed tests, invalid exclusions, wrong engine or suite selection, or task verification running the full project or whole backend Go suite. Editing either command is allowed.
+
+#### Scenario: An exclusion becomes invalid
+- **WHEN** the patch introduces a branch for an engine version excluded as unaffected
+- **THEN** name the invalid exclusion even if the original plan passed review
+
+### Requirement: Architecture across the change
+Review SHALL check all related edits across requests and commits against repository and module architecture, including layers, boundaries, file roles, data ownership and migrations. Check frontend placement, composition, imports and public APIs. Apply the API design skill to agent HTTP contract edits. No backend directory is exempt. New, worsened or multiplied violations and mandatory local repairs block as `architecture`.
+
+#### Scenario: Old and new violations in one backend file
+- **WHEN** an earlier edit adds a dependency and a later call crosses a module boundary in a formerly exempt directory
+- **THEN** cite both paths, the rule, consequence and required repair
+- **AND** report an unchanged unrelated layout defect as advisory `baseline` unless an explicit rule requires local repair, in which case cite the triggering edit and rule
+
+### Requirement: Excluded review inputs
+Review SHALL exclude generated files and the user API contract from every reviewer's path list and inspection. Instruct reviewers to exclude both from diffs.
+
+#### Scenario: Both contracts change
+- **WHEN** a patch edits both APIs and generated clients
+- **THEN** review only the agent contract among those files and report each API design violation as `architecture`
+
+### Requirement: Comment decisions
+Review SHALL assess added and edited whole-line code comments in context under project and module rules. Flag restatements even when mixed with reasons, prior behavior and issue numbers outside tests pinning that issue. Preserve genuine reasons and required tool markers. Skip this check without changed comments.
+
+#### Scenario: A comment repeats the function name
+- **WHEN** a changed comment paraphrases the function
+- **THEN** require correction wherever mandatory code shape applies and report advisory `comment` elsewhere, including earlier edits outside its coverage
+
+### Requirement: Implemented interface decisions
+Review SHALL apply the product design skill to changes in rendering files, stylesheets or interface dictionaries, with access to changed interface files and every changed committed browser reference image. Skip frontend tests alone. Report each rule violation fixable within the approved design as blocking `interface`, unsupported preferences as `minor` and changes to agreed behavior as `scope`.
+
+#### Scenario: Only the dictionary changes
+- **WHEN** new wording violates a product design rule
+- **THEN** name the rule and suggest a correction even without a component edit
+
+#### Scenario: The approved design requires two entry points
+- **WHEN** review proposes removing one
+- **THEN** leave the decision to the user without blocking
+
+### Requirement: Equivalent simplifications
+Review SHALL seek deletions, combinations and cheaper alternatives in production code, tests and their infrastructure, including drivers and fixtures, independently of coverage assessment. A `simplify` blocker SHALL locate the work, verify a concrete alternative in the repository and show material maintenance savings while preserving behavior, constraints and regression evidence. Small savings and preferences warrant at most `minor`. Changes to guarantees are `scope`.
+
+#### Scenario: Simplification stays independent on repeat
+
+- **WHEN** an implementation needs another automatic review after edits
+- **THEN** simplification checks its own findings and the edits in a separate session with the transcript
+- **AND** the joint technical reviewer receives the current request without the transcript or simplification findings
+
+#### Scenario: A draft and the code both implement a rejected option
+
+- **WHEN** the current request establishes that the user rejected a feature and the implementation follows a draft that still requires it
+- **THEN** correctness review reports `spec_mismatch` against the user's decision and requests correction of both
+- **AND** simplification review compares the code with the simplest agreed path and identifies removable mechanisms and tests together
+
+#### Scenario: A redundant restore fixture misses an access check
+- **WHEN** an existing fixture covers the same failures with equal isolation at materially lower cost but neither checks access
+- **THEN** identify the preserved cases in `simplify` and independently request the missing access assertion
+
+### Requirement: Each implementation decision has one owner
+
+Review SHALL assign each decision once per scoped patch, including committed edits. Only automatic review runs quick checks on unrelated edits. Require code shape on all eligible edits and independent checks of correctness, test evidence and simplification. Treat out-of-role verdicts as reviewer failures. Keep identical findings once per change in the report and unresolved set. Preserve distinct consequences and recheck affected edits against prior findings.
+
+#### Scenario: Mixed work
+
+- **WHEN** automatic review runs as one change finishes alongside unrelated edits
+- **THEN** the full reviewers receive only that change's paths and the other edits retain applicable quick checks
+- **AND** overlapping quick and full checks do not request the same decision twice
+
+#### Scenario: A previously unreviewed comment
+- **WHEN** the final request checks only the last task and a previous edit left a comment that repeats the function name
+- **THEN** the shape violation blocks completion even if the earlier edit is committed
+
+#### Scenario: Overlapping reports
+- **WHEN** reviewers report one defect twice and a separate consequence on the same path
+- **THEN** the report and unresolved set each retain both distinct findings once, so the repeat requests each repair once
+
+#### Scenario: Unverified task
+- **WHEN** a checked task lacks promised verification and no documentation file changed
+- **THEN** the documentation reviewer can block completion with a `docs` finding
+
+#### Scenario: Failure and repair
+
+- **WHEN** a simplification reviewer returns a missing coverage verdict while another reviewer reports a real defect
+- **THEN** the invalid response prevents acceptance without creating a test obligation
+- **AND** the defect remains available for recheck after the reviewer recovers

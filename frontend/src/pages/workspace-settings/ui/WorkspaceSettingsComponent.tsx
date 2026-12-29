@@ -5,8 +5,8 @@ import { useEffect, useEffectEvent, useId, useRef, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 
 import { databaseApi } from '@/entities/databases';
-import type { User } from '@/entities/users';
-import { UserRole } from '@/entities/users';
+import type { InstanceSettings, User } from '@/entities/users';
+import { UserRole, useIsDesktop } from '@/entities/users';
 import { type Workspace, WorkspaceRole, workspaceApi } from '@/entities/workspaces';
 import { WorkspaceAuditLogsComponent } from '@/pages/workspace-settings/ui/WorkspaceAuditLogsComponent';
 import { WorkspaceMembersComponent } from '@/pages/workspace-settings/ui/WorkspaceMembersComponent';
@@ -23,17 +23,23 @@ import { LoadFailure } from '@/shared/ui';
 interface Props {
   selectedWorkspace: Workspace;
   user: User;
+  instanceSettings?: InstanceSettings;
   onRenamed?: (workspace: Workspace) => void;
   onDeleted?: (workspaceId: string) => void;
   onUnavailable?: (workspaceId: string) => void;
+  onOpenDatabasusBackups?: () => void;
 }
+
+const DATABASUS_BACKUP_IN_USE_CODE = 'databasus_backup_in_use';
 
 export function WorkspaceSettingsComponent({
   selectedWorkspace,
   user,
+  instanceSettings,
   onRenamed,
   onDeleted,
   onUnavailable,
+  onOpenDatabasusBackups,
 }: Props) {
   const client = useQueryClient();
   const updateWorkspaceMutation = useSessionMutation({
@@ -172,6 +178,7 @@ export function WorkspaceSettingsComponent({
     workspace: Workspace;
     revision: number;
   }>();
+  const isServer = !useIsDesktop();
   const isInstanceAdmin = user.role === UserRole.ADMIN;
   const canEdit =
     isInstanceAdmin ||
@@ -270,8 +277,18 @@ export function WorkspaceSettingsComponent({
                       className="inline-block shrink-0 align-middle"
                     />
                   }
-                  title={translateApiError(mutationError, t)}
-                />
+                  title={
+                    isHoldingEveryDestination(mutationError)
+                      ? t('workspaces.settings.databasusBackupInUse')
+                      : translateApiError(mutationError, t)
+                  }
+                >
+                  {isHoldingEveryDestination(mutationError) && onOpenDatabasusBackups && (
+                    <Button size="xs" variant="outline" onClick={onOpenDatabasusBackups}>
+                      {t('storages.config.openDatabasusBackups')}
+                    </Button>
+                  )}
+                </Alert>
               )}
               {!canEdit && (
                 <div className="my-4 max-w-125 rounded-md bg-surface p-3">
@@ -332,13 +349,16 @@ export function WorkspaceSettingsComponent({
                   )}
                 </div>
 
-                <div className="max-w-2xl border-b border-border pb-6">
-                  <WorkspaceMembersComponent
-                    selectedWorkspace={selectedWorkspace}
-                    user={user}
-                    onUnavailable={handleUnavailable}
-                  />
-                </div>
+                {isServer && (
+                  <div className="max-w-2xl border-b border-border pb-6">
+                    <WorkspaceMembersComponent
+                      selectedWorkspace={selectedWorkspace}
+                      user={user}
+                      instanceSettings={instanceSettings}
+                      onUnavailable={handleUnavailable}
+                    />
+                  </div>
+                )}
 
                 {canDelete && (
                   <div className="max-w-2xl border-b border-border pb-6">
@@ -439,3 +459,8 @@ export function WorkspaceSettingsComponent({
     </div>
   );
 }
+
+// The workspace's storages hold every Databasus backup destination, so it needs its own explanation
+// rather than the one about a single storage.
+const isHoldingEveryDestination = (error: unknown): boolean =>
+  error instanceof ApiError && error.code === DATABASUS_BACKUP_IN_USE_CODE;

@@ -32,10 +32,10 @@ type team struct {
 	workspace apiclient.Workspace
 }
 
-func newTeam(t *testing.T) team {
+func newTeam(t *testing.T, options ...apptest.Option) team {
 	t.Helper()
 
-	app := apptest.New(t)
+	app := apptest.New(t, options...)
 	admin := app.CreateAdmin(t)
 	owner := app.CreateNonAdminUser(t, admin)
 
@@ -52,7 +52,7 @@ func newTeam(t *testing.T) team {
 func (tm team) addMember(
 	t *testing.T,
 	role apiclient.AssignableWorkspaceRole,
-) (apptest.Session, apiclient.AddedWorkspaceMember) {
+) (apptest.Session, apiclient.WorkspaceMember) {
 	t.Helper()
 
 	tm.app.Clock.Advance(time.Second)
@@ -186,7 +186,7 @@ func sendRawRequest(t *testing.T, app *apptest.App, session apptest.Session, met
 		bytes.NewBufferString(body))
 	require.NoError(t, err)
 	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Authorization", "Bearer "+session.Token)
+	request.AddCookie(&http.Cookie{Name: apiclient.SessionCookieName, Value: session.Token})
 
 	response, err := http.DefaultClient.Do(request)
 	require.NoError(t, err)

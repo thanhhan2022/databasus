@@ -2,21 +2,13 @@ package mysql
 
 import (
 	"context"
-	"crypto/tls"
 	"database/sql"
 	"fmt"
 	"log/slog"
-	"time"
 
-	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 
 	"databasus-backend/internal/engines/mysqlfamily"
-)
-
-const (
-	connectionTimeout   = 15 * time.Second
-	skipVerifyTLSConfig = "mysql-skip-verify"
 )
 
 // Source is the engine's handle on one MySQL database.
@@ -50,11 +42,11 @@ type Inspection struct {
 }
 
 // TestConnection pings the database, inspects it, and fails when the account cannot read
-// everything the dump would include apart from excludeTables.
+// everything the dump of tableSelection would include.
 func (s *Source) TestConnection(
 	ctx context.Context,
 	logger *slog.Logger,
-	excludeTables []string,
+	tableSelection mysqlfamily.TableSelection,
 ) (Inspection, error) {
 	if s.settings.Database == "" {
 		return Inspection{}, ErrDatabaseNameRequired
@@ -81,7 +73,7 @@ func (s *Source) TestConnection(
 		return Inspection{}, fmt.Errorf("failed to ping MySQL database '%s': %w", s.settings.Database, err)
 	}
 
-	inspection, err := s.inspect(ctx, db, logger, excludeTables)
+	inspection, err := s.inspect(ctx, db, logger, tableSelection)
 	if err != nil {
 		return Inspection{}, err
 	}
@@ -93,16 +85,20 @@ func (s *Source) TestConnection(
 	return inspection, nil
 }
 
-// Inspect detects the version and reads what the account may dump apart from excludeTables,
+// Inspect detects the version and reads what the account may dump of tableSelection,
 // without judging whether that is enough.
-func (s *Source) Inspect(ctx context.Context, logger *slog.Logger, excludeTables []string) (Inspection, error) {
+func (s *Source) Inspect(
+	ctx context.Context,
+	logger *slog.Logger,
+	tableSelection mysqlfamily.TableSelection,
+) (Inspection, error) {
 	db, err := s.openDB()
 	if err != nil {
 		return Inspection{}, fmt.Errorf("failed to connect to database: %w", err)
 	}
 	defer closeDB(ctx, db, logger)
 
-	return s.inspect(ctx, db, logger, excludeTables)
+	return s.inspect(ctx, db, logger, tableSelection)
 }
 
 func (s *Source) DetectVersion(ctx context.Context, logger *slog.Logger) (Version, error) {
@@ -119,7 +115,7 @@ func (s *Source) inspect(
 	ctx context.Context,
 	db *sql.DB,
 	logger *slog.Logger,
-	excludeTables []string,
+	tableSelection mysqlfamily.TableSelection,
 ) (Inspection, error) {
 	version, err := s.detectVersion(ctx, db)
 	if err != nil {
@@ -127,11 +123,11 @@ func (s *Source) inspect(
 	}
 
 	backupPrivileges, err := readBackupPrivileges(ctx, backupPrivilegesQuery{
-		DB:            db,
-		Logger:        logger,
-		Version:       version,
-		SchemaName:    s.settings.Database,
-		ExcludeTables: excludeTables,
+		DB:             db,
+		Logger:         logger,
+		Version:        version,
+		SchemaName:     s.settings.Database,
+		TableSelection: tableSelection,
 	})
 	if err != nil {
 		return Inspection{}, err
@@ -140,47 +136,20 @@ func (s *Source) inspect(
 	return Inspection{Version: version, Privileges: backupPrivileges}, nil
 }
 
-// openDB opens a pool of one connection, so every query runs in the same session.
 func (s *Source) openDB() (*sql.DB, error) {
-	db, err := sql.Open("mysql", s.buildDSN())
-	if err != nil {
+	if err := s.settings.Validate(); err != nil {
 		return nil, err
 	}
 
-	db.SetConnMaxLifetime(connectionTimeout)
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-
-	return db, nil
-}
-
-func (s *Source) buildDSN() string {
-	tlsConfig := "false"
-	allowCleartext := ""
-
-	if s.settings.IsHTTPS {
-		// The HTTPS option encrypts the connection without verifying the server certificate. A
-		// second registration under the same name replaces the first, so the error is ignored.
-		// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification
-		_ = mysqldriver.RegisterTLSConfig(skipVerifyTLSConfig, &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: true,
-		})
-
-		tlsConfig = skipVerifyTLSConfig
-		allowCleartext = "&allowCleartextPasswords=1"
-	}
-
-	return fmt.Sprintf(
-		"%s:%s@tcp(%s:%d)/%s?parseTime=true&timeout=15s&tls=%s&charset=utf8mb4%s",
-		s.settings.Username,
-		s.settings.Password,
-		s.settings.Host,
-		s.settings.Port,
-		s.settings.Database,
-		tlsConfig,
-		allowCleartext,
-	)
+	return mysqlfamily.OpenSingleSessionDB(mysqlfamily.DriverConnection{
+		Host:                       s.settings.Host,
+		Port:                       s.settings.Port,
+		Username:                   s.settings.Username,
+		Password:                   s.settings.Password,
+		Database:                   s.settings.Database,
+		IsEncrypted:                s.settings.IsHTTPS,
+		IsCleartextPasswordAllowed: true,
+	})
 }
 
 func closeDB(ctx context.Context, db *sql.DB, logger *slog.Logger) {

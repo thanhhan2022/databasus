@@ -45,22 +45,13 @@ Databasus SHALL NOT start a second upload of a segment while an upload of that s
 
 ### Requirement: Storage accepts overlapping segment writes
 
-For a storage of type S3-compatible, Azure Blob, SFTP, FTP, SMB or local, four writers SHALL be able to consume independent upload streams while all four writes remain unfinished. Each writer SHALL store a 16 MiB segment-sized file followed by its 1 KiB metadata file without mixing, truncating or overwriting another writer's content. Completion SHALL NOT depend on meeting an elapsed-time or transfer-rate threshold.
+For a storage of type S3-compatible, Azure Blob, SFTP, FTP, SMB or local, four writers SHALL be able to consume independent upload streams while all four writes remain unfinished. Each writer SHALL store a 16 MiB segment-sized file without mixing, truncating or overwriting another writer's content. Completion SHALL NOT depend on meeting an elapsed-time or transfer-rate threshold.
 
 #### Scenario: Four uploads overlap
 
 - **WHEN** four writers start independent segment uploads and each upload source is held before providing its content
 - **THEN** all four writes request content before any source is released
-- **AND** after the sources are released, every segment and metadata file can be read back with its original content
-
-### Requirement: Consecutive writes reuse storage connections
-
-For a storage of type S3-compatible, Azure Blob, SFTP, FTP or SMB, consecutive successful writes using unchanged settings SHALL reuse healthy connections. FTP data connections are separate from its reusable control connection.
-
-#### Scenario: Metadata files follow a successful write
-
-- **WHEN** a write establishes a healthy connection and ten metadata files are then written sequentially with unchanged settings
-- **THEN** no additional storage session or HTTP connection is opened for those writes
+- **AND** after the sources are released, every segment file can be read back with its original content
 
 ### Requirement: SFTP streams keep blocks in flight
 
@@ -177,7 +168,7 @@ Databasus SHALL track the archive progress point: the WAL position up to which e
 For each streaming database, the periodic archiving log entry SHALL report the following for the interval since the previous entry:
 
 - the number of segments archived and their size;
-- the average and the longest time of each upload step: claiming the segment, writing the segment, writing its metadata and committing;
+- the average and the longest time of each upload step: claiming the segment, writing the segment and committing;
 - the highest number of uploads that ran at the same time.
 
 It SHALL keep reporting how many bytes the archive is behind the source.
@@ -203,7 +194,7 @@ Before publishing new timeline history, Databasus SHALL verify that it was obtai
 
 - **WHEN** the source address reaches another cluster with a history file bearing the requested name
 - **THEN** Databasus rejects the history
-- **AND** no artifact, metadata or catalog entry is published for it
+- **AND** no artifact or catalog entry is published for it
 
 #### Scenario: Invalid history response
 
@@ -218,48 +209,64 @@ Before publishing new timeline history, Databasus SHALL verify that it was obtai
 
 ### Requirement: Timeline history publication is atomic and repeatable
 
-Databasus SHALL publish a timeline history artifact, its metadata and its catalog entry as one recoverable result. Repeated or concurrent processing of one database's timeline SHALL retain one published history entry and one matching artifact/metadata pair. Unpublished attempts SHALL remain eligible for cleanup. History publication SHALL obey the current backup storage selection and its generation, including when reusing an existing entry.
+Databasus SHALL publish a timeline history artifact and its catalog entry as one recoverable result. Repeated or concurrent processing of one database's timeline in one source cluster SHALL retain one published history entry and one matching artifact. Unpublished attempts SHALL remain eligible for cleanup. A new history publication attempt SHALL write to the current primary storage. An attempt SHALL publish into the storage that was primary when it started, under that storage's list row. It SHALL publish only while that list row exists and no physical history reset has happened since the attempt started. The same check SHALL apply when an attempt reuses an existing entry. An existing entry SHALL be reused wherever its stored copies lie.
 
 #### Scenario: The receiver and a FULL process the same history
 
 - **WHEN** WAL reception and FULL completion concurrently process the same timeline
 - **THEN** both resolve to the same published history entry
-- **AND** any losing attempt's files are scheduled for cleanup without deleting the winning pair
+- **AND** any losing attempt's file is scheduled for cleanup without deleting the winning artifact
 
 #### Scenario: Storage changes during a history upload
 
-- **WHEN** the selected backup storage changes before an in-flight history upload publishes
-- **THEN** the old upload cannot publish into the replaced storage
-- **AND** its artifact and metadata remain covered by the existing cleanup rules
-- **AND** the current generation can acquire and publish the required history again
+- **WHEN** the storage an in-flight history upload writes to is removed from the list before the upload publishes
+- **THEN** the old upload cannot publish into the removed storage
+- **AND** its artifact remains covered by the existing cleanup rules
+- **AND** while the WAL stream runs, the history of that timeline is published in the current primary storage within a minute, as "Lost timeline history is published again from the source database" in `physical-backup-copies` requires
+
+#### Scenario: The list is reordered during a history upload
+
+- **WHEN** the list A, B becomes B, A before an in-flight history upload to A publishes
+- **THEN** the upload publishes into A, and the history entry has a `STORED` copy in A and a `PENDING` copy in B
+
+#### Scenario: An existing entry in a secondary storage
+
+- **WHEN** the history of timeline 2 is stored only in B, and a FULL on timeline 2 processes that history while the primary storage is A
+- **THEN** the FULL reuses the existing entry and publishes no second history for timeline 2
+
+#### Scenario: The physical history resets during a history upload
+
+- **WHEN** a history upload to A is in flight, and a list change leaves no available chain, so the physical history resets
+- **THEN** the old upload publishes no history entry, and its artifact is scheduled for cleanup
+- **AND** an old attempt that finds an existing entry for its timeline gets the same refusal and does not reuse it
 
 #### Scenario: Acquisition or storage write fails
 
-- **WHEN** acquiring history or writing its artifact or metadata fails
+- **WHEN** acquiring history or writing its artifact fails
 - **THEN** no successful history entry is published
 - **AND** a locally pending history notification remains available for a later attempt
 - **AND** cancellation stops the acquisition without an unbounded wait
 
 ### Requirement: Every WAL session belongs to the configured cluster
 
-Before accepting WAL from a new source connection, Databasus SHALL compare the system identifier reported on that connection with the configured database's saved system identifier. The connection that supplies WAL SHALL be the connection whose identity was verified. This applies to initial reception, reception after a Databasus restart, and every reconnect, including any reconnect performed inside a receiver. Missing saved identity SHALL prevent reception rather than cause Databasus to learn an identity from the current address.
+Before accepting WAL from a new source connection, Databasus SHALL compare the system identifier reported on that connection with the saved system identifier of the configured database's current source cluster. The connection that supplies WAL SHALL be the connection whose identity was verified. This applies to initial reception, reception after a Databasus restart, and every reconnect, including any reconnect performed inside a receiver. Missing saved identity SHALL prevent reception rather than cause Databasus to learn an identity from the current address.
 
-An identity mismatch SHALL prevent foreign WAL from entering the configured database's local queue, backup storage or catalog. Matching credentials, slot names, timeline numbers, WAL positions or WAL filenames SHALL NOT substitute for identity verification. A failed identity check SHALL NOT update the saved identifier.
+An identity mismatch SHALL prevent foreign WAL from entering the configured database's local queue, backup storage or catalog. Matching credentials, slot names, timeline numbers, WAL positions or WAL filenames SHALL NOT substitute for identity verification. A failed identity check SHALL NOT update the saved identifier. A connection to a cluster of another PostgreSQL major that physical backups support SHALL NOT supply WAL on that connection either; Databasus SHALL adopt that cluster as a new source cluster, as the `physical-backups/source-clusters` spec defines, and SHALL accept its WAL only on a later connection verified against the adopted identity.
 
 #### Scenario: First reception reaches an unrelated cluster
 
-- **WHEN** the configured address accepts a replication connection to another cluster with working credentials, a matching timeline, overlapping WAL positions and the configured slot
+- **WHEN** the configured address accepts a replication connection to another cluster of the same PostgreSQL major with working credentials, a matching timeline, overlapping WAL positions and the configured slot
 - **THEN** Databasus rejects reception because the system identifier differs
 - **AND** no WAL from that cluster enters the configured database's queue, storage or catalog
 
 #### Scenario: Running reception reconnects to another cluster
 
-- **WHEN** reception from the expected cluster loses its connection and a subsequent connection reaches an unrelated cluster with otherwise compatible replication settings
+- **WHEN** reception from the expected cluster loses its connection and a subsequent connection reaches an unrelated cluster of the same PostgreSQL major with otherwise compatible replication settings
 - **THEN** the new connection is verified and refused before its WAL is accepted
 
 #### Scenario: Preliminary checks and WAL reception reach different clusters
 
-- **WHEN** preliminary SQL checks reach the expected cluster but a new WAL connection reaches an unrelated cluster
+- **WHEN** preliminary SQL checks reach the expected cluster but a new WAL connection reaches an unrelated cluster of the same PostgreSQL major
 - **THEN** the actual WAL connection is refused because of its system identifier
 - **AND** this applies both to initial reception and to a reconnect of an already running receiver
 
@@ -268,6 +275,12 @@ An identity mismatch SHALL prevent foreign WAL from entering the configured data
 - **WHEN** a database configured for WAL reception has no saved system identifier
 - **THEN** Databasus refuses reception until the configuration has a valid saved identity
 - **AND** it does not accept the identity supplied by the current endpoint as a replacement
+
+#### Scenario: The address reaches an upgraded cluster
+
+- **WHEN** a WAL connection reaches a cluster with another system identifier and a PostgreSQL major one above the current source cluster's
+- **THEN** no WAL of that connection enters the previous source cluster's queue, storage or catalog
+- **AND** WAL of the next verified connection to the adopted cluster belongs to the new source cluster
 
 ### Requirement: WAL receiver setup has a bounded lifetime
 
@@ -282,11 +295,11 @@ Each receiver attempt SHALL bound setup until the verified upstream session firs
 
 ### Requirement: Identity refusal preserves the original recoverable archive
 
-Rejecting a foreign source SHALL leave the expected cluster's existing backups and legitimate completed queued WAL available. Queued segments SHALL either remain available for the existing upload mechanism or be archived normally; refusal SHALL NOT discard them to reset reception. An ordinary Databasus restart with completed queued WAL SHALL obey the same rule. Normal retention and explicit user deletion remain governed by their existing requirements.
+Rejecting a foreign source SHALL leave the expected cluster's existing backups and legitimate completed queued WAL available. Queued segments SHALL either remain available for the existing upload mechanism or be archived normally; refusal SHALL NOT discard them to reset reception. An ordinary Databasus restart with completed queued WAL SHALL obey the same rule. Normal retention and explicit user deletion remain governed by their existing requirements. When the foreign source is adopted as a new source cluster instead, the `physical-backups/source-clusters` spec keeps the previous cluster's archive restorable.
 
 #### Scenario: Restart with original WAL queued and a foreign source
 
-- **WHEN** Databasus stops normally with completed WAL of cluster A still queued and starts with its saved address now reaching cluster B
+- **WHEN** Databasus stops normally with completed WAL of cluster A still queued and starts with its saved address now reaching cluster B of the same PostgreSQL major
 - **THEN** reception from B is refused
 - **AND** completed queued WAL of A remains available locally or through its normal archived representation
 - **AND** existing backups of A remain downloadable
@@ -299,11 +312,11 @@ Rejecting a foreign source SHALL leave the expected cluster's existing backups a
 
 ### Requirement: WAL reception resumes only against the saved identity
 
-While WAL streaming remains enabled, Databasus SHALL retry a refused source through its normal receiver supervision without changing the saved identifier. Once the expected source returns and a verified WAL session begins streaming, reception SHALL resume with the retained queue and existing resume rules. An identity refusal alone SHALL NOT request a slot rebuild or a replacement FULL. Existing backup-scheduler rules for an unresolved backup identity mismatch remain unchanged.
+While WAL streaming remains enabled, Databasus SHALL retry a refused source through its normal receiver supervision without changing the saved identifier. Once the expected source returns and a verified WAL session begins streaming, reception SHALL resume with the retained queue and existing resume rules. An identity refusal alone SHALL NOT request a slot rebuild or a replacement FULL. Adopting a new source cluster is not a refusal; its slot and its FULL follow the `physical-backups/source-clusters` spec. Existing backup-scheduler rules for an unresolved backup identity mismatch remain unchanged.
 
 #### Scenario: Wrong source remains behind the address
 
-- **WHEN** later receiver attempts still reach an unrelated cluster
+- **WHEN** later receiver attempts still reach an unrelated cluster of the same PostgreSQL major
 - **THEN** each attempt is refused without receiving foreign WAL or adopting its identity
 
 #### Scenario: Expected source returns
@@ -316,3 +329,46 @@ While WAL streaming remains enabled, Databasus SHALL retry a refused source thro
 - **WHEN** reception has resumed against the expected cluster but automatic backups were paused by an unresolved backup identity mismatch
 - **THEN** WAL resumption does not clear that backup failure
 - **AND** automatic backups resume only after the existing successful operator-requested FULL recovery condition is met
+
+### Requirement: Conflicting timeline history blocks its fork point
+
+When Databasus publishes verified history for a database and timeline, it SHALL record the history's parent timeline and its fork point's LSN with the published entry. When the database already has a published entry for that timeline, Databasus SHALL compare the parent timeline and fork point's LSN of the fresh history with those of the entry:
+
+- If they match, the entry SHALL be reused unchanged.
+- If they differ, for example because a cluster restored from a backup reused a timeline number with another fork point, the entry's artifact, parent timeline and fork point SHALL be kept, the entry SHALL be marked conflicting, and nothing new SHALL be published. The mark SHALL be permanent: a later report that matches the entry SHALL NOT make the fork point usable again. No restore set SHALL cross a conflicting fork point, and no incremental backup SHALL extend a chain across it. The conflict SHALL be logged with the database and timeline, without the history contents.
+- If the entry was published by a Databasus version that did not record fork points, the entry SHALL be reused unchanged and SHALL NOT be marked conflicting. Its fork point stays unknown and therefore unusable.
+
+Matching cluster identity SHALL NOT establish that two histories describe the same branch.
+
+#### Scenario: Same timeline number, different fork point
+
+- **WHEN** history for timeline 2 is published with a fork point at one LSN and the source later reports a valid history for timeline 2 with another fork point
+- **THEN** the published artifact, parent timeline and fork point are kept, the entry is marked conflicting, and nothing new is published
+- **AND** a warning names the database and timeline and contains no history contents
+- **AND** a restore target that would require crossing into timeline 2 from an earlier timeline is refused with `409` and code `target_time_unreachable`
+- **AND** an incremental backup that would extend an earlier-timeline chain onto timeline 2 ends as `CHAIN_BROKEN` with reason `TIMELINE_SWITCH_DETECTED`
+
+#### Scenario: The same history arrives again
+
+- **WHEN** the source reports history for a timeline whose parent timeline and fork point match a published entry that was never marked conflicting
+- **THEN** the published entry is reused and the fork point remains usable
+
+#### Scenario: A conflict mark persists
+
+- **WHEN** an entry was marked conflicting and the source later reports history whose parent timeline and fork point match the entry
+- **THEN** the entry stays marked conflicting and its fork point stays unusable
+
+#### Scenario: History arrives for an entry published without a fork point
+
+- **WHEN** an entry for timeline 2 was published by an earlier Databasus version without a fork point and the source reports history for timeline 2
+- **THEN** the entry is reused unchanged, no new entry is published and the entry is not marked conflicting
+- **AND** a restore target that would require crossing into timeline 2 from an earlier timeline is refused with `409` and code `target_time_unreachable`
+
+### Requirement: Storage connections are reused across consecutive writes
+
+For a storage of type S3-compatible, Azure Blob, SFTP, FTP or SMB, consecutive successful writes using unchanged settings SHALL reuse healthy connections. FTP data connections are separate from its reusable control connection.
+
+#### Scenario: Small files follow a successful write
+
+- **WHEN** a write establishes a healthy connection and ten 1 KiB files are then written sequentially with unchanged settings
+- **THEN** no additional storage session or HTTP connection is opened for those writes

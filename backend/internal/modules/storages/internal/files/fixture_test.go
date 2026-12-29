@@ -288,8 +288,15 @@ func (p *fakeProvider) setDeleteErr(err error) {
 }
 
 type fakeLocator struct {
-	provider *fakeProvider
+	provider FileProvider
+	settings providers.Settings
 	err      error
+	// unavailableStorages fail to locate with their error while the other storages locate.
+	unavailableStorages map[uuid.UUID]error
+}
+
+func (l *fakeLocator) GetRegisteredCleanupTypes() []providers.Type {
+	return []providers.Type{providers.TypeLocal}
 }
 
 func (l *fakeLocator) LocateStorage(_ context.Context, storageID uuid.UUID) (LocatedStorage, error) {
@@ -297,9 +304,13 @@ func (l *fakeLocator) LocateStorage(_ context.Context, storageID uuid.UUID) (Loc
 		return LocatedStorage{}, l.err
 	}
 
+	if unavailableErr, isUnavailable := l.unavailableStorages[storageID]; isUnavailable {
+		return LocatedStorage{}, unavailableErr
+	}
+
 	return LocatedStorage{
 		Provider: l.provider,
-		Location: providers.Location{StorageID: storageID, Settings: nil},
+		Location: providers.Location{StorageID: storageID, Settings: l.settings},
 	}, nil
 }
 

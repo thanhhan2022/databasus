@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 
 	mariadbengine "databasus-backend/internal/engines/mariadb"
+	"databasus-backend/internal/engines/mysqlfamily"
 	"databasus-backend/internal/lib/crypto"
 	"databasus-backend/internal/modules/databases/internal/providers"
 )
@@ -15,6 +16,7 @@ import (
 const maxPort = 65535
 
 type Deps struct {
+	PrivateTempDir string
 	Repositories   Repositories
 	FieldEncryptor *crypto.FieldEncryptor
 	// Logger receives the records of the SSH tunnels the provider opens.
@@ -25,6 +27,7 @@ type Deps struct {
 }
 
 type Provider struct {
+	privateTempDir string
 	repository     *settingsRepository
 	fieldEncryptor *crypto.FieldEncryptor
 	logger         *slog.Logger
@@ -33,6 +36,7 @@ type Provider struct {
 
 func New(deps Deps) *Provider {
 	return &Provider{
+		privateTempDir: deps.PrivateTempDir,
 		repository:     deps.Repositories.settings,
 		fieldEncryptor: deps.FieldEncryptor,
 		logger:         deps.Logger,
@@ -63,6 +67,23 @@ func (p *Provider) Validate(settings providers.Settings) error {
 		return providers.NewInvalidSettingError("username", "is required")
 	case mariadbSettings.Password == "":
 		return providers.NewInvalidSettingError("password", "is required")
+	}
+
+	if mariadbSettings.GetTableSelection().IsEveryIncludedTableExcluded() {
+		return providers.NewInvalidSettingError(
+			"includeTables",
+			"leaves no table to back up once the excluded tables are removed",
+		)
+	}
+
+	err = providers.ValidateMysqlFamilyConnectionValues(mysqlfamily.ConnectionValues{
+		Host:     mariadbSettings.Host,
+		Username: mariadbSettings.Username,
+		Password: mariadbSettings.Password,
+		Database: mariadbSettings.Database,
+	})
+	if err != nil {
+		return err
 	}
 
 	return providers.ValidateSSHTunnel(mariadbSettings.SSHTunnel)
@@ -103,6 +124,7 @@ func (p *Provider) CopyForNewDatabase(settings providers.Settings) providers.Set
 		return settings
 	}
 
+	mariadbSettings.IncludeTables = slices.Clone(mariadbSettings.IncludeTables)
 	mariadbSettings.ExcludeTables = slices.Clone(mariadbSettings.ExcludeTables)
 	mariadbSettings.Privileges = slices.Clone(mariadbSettings.Privileges)
 
@@ -141,6 +163,12 @@ func (p *Provider) GetTelemetryFacts(settings providers.Settings) (providers.Tel
 	}, nil
 }
 
+func (p *Provider) IsNeonHost(settings providers.Settings) (bool, error) {
+	_, err := providers.CastSettings[Settings](settings)
+
+	return false, err
+}
+
 func (p *Provider) GetConnectionSettings(
 	databaseID uuid.UUID,
 	settings providers.Settings,
@@ -156,10 +184,13 @@ func (p *Provider) GetConnectionSettings(
 	}
 
 	return providers.MariadbConnectionSettings{
-		DatabaseID:          databaseID,
-		Engine:              engineSettings,
-		Version:             mariadbSettings.Version,
-		ExcludeTables:       slices.Clone(mariadbSettings.ExcludeTables),
+		DatabaseID: databaseID,
+		Engine:     engineSettings,
+		Version:    mariadbSettings.Version,
+		TableSelection: mysqlfamily.TableSelection{
+			IncludeTables: slices.Clone(mariadbSettings.IncludeTables),
+			ExcludeTables: slices.Clone(mariadbSettings.ExcludeTables),
+		},
 		Privileges:          slices.Clone(mariadbSettings.Privileges),
 		IsExcludeEvents:     mariadbSettings.IsExcludeEvents,
 		IsSkipGaleraDisable: mariadbSettings.IsSkipGaleraDisable,
@@ -178,12 +209,13 @@ func (p *Provider) decryptEngineSettings(settings Settings) (mariadbengine.Setti
 	}
 
 	return mariadbengine.Settings{
-		Host:      settings.Host,
-		Port:      settings.Port,
-		Username:  settings.Username,
-		Password:  password,
-		Database:  settings.Database,
-		IsHTTPS:   settings.IsHTTPS,
-		SSHTunnel: tunnelSettings,
+		PrivateTempDir: p.privateTempDir,
+		Host:           settings.Host,
+		Port:           settings.Port,
+		Username:       settings.Username,
+		Password:       password,
+		Database:       settings.Database,
+		IsHTTPS:        settings.IsHTTPS,
+		SSHTunnel:      tunnelSettings,
 	}, nil
 }

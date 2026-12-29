@@ -15,6 +15,7 @@ import (
 	"databasus-backend/internal/lib/database"
 	"databasus-backend/internal/lib/logging"
 	"databasus-backend/internal/modules/databases/internal/providers"
+	"databasus-backend/internal/modules/databases/internal/providers/postgresqlphysical"
 	"databasus-backend/internal/modules/notifiers"
 	"databasus-backend/internal/modules/users"
 	"databasus-backend/internal/modules/workspaces"
@@ -25,12 +26,14 @@ const maxDatabaseNameLength = 255
 type Deps struct {
 	Repositories Repositories
 	Registry     *providers.Registry
-	Transactor   *database.Transactor
-	Logger       *slog.Logger
-	AuditLog     *audit.Log
-	Users        users.Module
-	Workspaces   workspaces.Module
-	Notifiers    notifiers.Module
+	// PhysicalDatabases saves the identity of a cluster that physical backups adopted.
+	PhysicalDatabases *postgresqlphysical.Provider
+	Transactor        *database.Transactor
+	Logger            *slog.Logger
+	AuditLog          *audit.Log
+	Users             users.Module
+	Workspaces        workspaces.Module
+	Notifiers         notifiers.Module
 }
 
 // Service keeps databases with their provider settings and notifier attachments, and publishes the
@@ -39,6 +42,7 @@ type Service struct {
 	repository               *databaseRepository
 	notifierAttachments      *notifierAttachmentRepository
 	registry                 *providers.Registry
+	physicalDatabases        *postgresqlphysical.Provider
 	transactor               *database.Transactor
 	logger                   *slog.Logger
 	audit                    auditRecorder
@@ -55,6 +59,7 @@ func NewService(deps Deps) *Service {
 		repository:               deps.Repositories.databases,
 		notifierAttachments:      deps.Repositories.notifierAttachments,
 		registry:                 deps.Registry,
+		physicalDatabases:        deps.PhysicalDatabases,
 		transactor:               deps.Transactor,
 		logger:                   deps.Logger,
 		audit:                    auditRecorder{auditLog: deps.AuditLog, users: deps.Users},
@@ -657,13 +662,18 @@ func (s *Service) loadNotifierIDs(ctx context.Context, databases []Database) ([]
 	return attachedDatabases, nil
 }
 
-// ToConnectionError answers the refusal of the user's server as database_connection_failed, and keeps
-// an internal failure, such as a secret that does not decrypt, internal.
+// ToConnectionError answers the refusal of the user's server as database_connection_failed, a source
+// without a slot WAL limit as slot_wal_limit_missing, and keeps an internal failure, such as a secret
+// that does not decrypt, internal.
 func ToConnectionError(err error) error {
 	var problem *apierror.Problem
 	if errors.As(err, &problem) || errors.Is(err, providers.ErrSecretUnreadable) ||
 		errors.Is(err, providers.ErrSettingsOfAnotherType) {
 		return err
+	}
+
+	if errors.Is(err, providers.ErrSlotWalLimitMissing) {
+		return NewSlotWalLimitMissingError(err)
 	}
 
 	return NewConnectionFailedError(err)

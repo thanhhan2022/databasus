@@ -3,17 +3,18 @@ package pgrestore
 import "strconv"
 
 type ArgsSpec struct {
-	Host                string
-	Port                int
-	User                string
-	Database            string
-	ParallelJobs        int
-	IsTimescaleDB       bool
-	IsRestoreOwnership  bool
-	IsRestorePrivileges bool
-	IsVerbose           bool
-	TocListPath         string
-	ArchivePath         string
+	Host                  string
+	Port                  int
+	User                  string
+	Database              string
+	ParallelJobs          int
+	IsTimescaleDB         bool
+	IsRestoreOwnership    bool
+	IsRestorePrivileges   bool
+	IsVerbose             bool
+	ShouldExcludeComments bool
+	TocListPath           string
+	ArchivePath           string
 }
 
 func BuildArgs(spec ArgsSpec) []string {
@@ -43,6 +44,10 @@ func BuildArgs(spec ArgsSpec) []string {
 		args = append(args, "--no-acl")
 	}
 
+	if spec.ShouldExcludeComments {
+		args = append(args, "--no-comments")
+	}
+
 	if spec.TocListPath != "" {
 		args = append(args, "-L", spec.TocListPath)
 	}
@@ -54,6 +59,8 @@ func BuildArgs(spec ArgsSpec) []string {
 	return args
 }
 
+const MaxParallelJobs = 8
+
 func GetParallelJobs(requestedJobs int, isTimescaleDB bool) int {
 	// Parallel pg_restore loads dependent _timescaledb_catalog rows before the chunk rows
 	// they reference, violating the catalog's foreign keys. TimescaleDB needs one job.
@@ -61,5 +68,5 @@ func GetParallelJobs(requestedJobs int, isTimescaleDB bool) int {
 		return 1
 	}
 
-	return max(1, min(requestedJobs, 8))
+	return max(1, min(requestedJobs, MaxParallelJobs))
 }

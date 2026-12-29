@@ -17,6 +17,7 @@ import (
 
 	apiclient "databasus-backend/internal/lib/apiclient"
 	containers "databasus-backend/internal/lib/testcontainers"
+	"databasus-backend/internal/lib/testplatform"
 )
 
 // Without this the tunnel tests would stay green if the tunnel silently stopped being used, because
@@ -44,22 +45,22 @@ func TestBastionedPostgres(t *testing.T) {
 func TestDatabaseSSHTunnel(t *testing.T) {
 	t.Parallel()
 
-	topology := containers.StartPostgresBehindSSHBastion(t, "postgres:16")
-	server := containers.StartPostgres(t, "postgres:16")
+	getTopology := containers.NewVersionServer(t, "postgres:16", containers.StartPostgresBehindSSHBastion)
+	getServer := containers.NewVersionServer(t, "postgres:16", containers.StartPostgres)
 
 	t.Run("creates a database over a password tunnel with its detected version and without the tunnel secrets",
 		func(t *testing.T) {
 			tm := newTeam(t)
 
 			createdDatabase := tm.createDatabaseNamed(t, "Bastioned",
-				fromLogicalSettings(t, newBastionedLogicalSettings(topology)))
+				fromLogicalSettings(t, newBastionedLogicalSettings(getTopology(t))))
 
 			createdLogical := getLogicalSettings(t, createdDatabase)
 			assert.Equal(t, new(apiclient.PostgresqlVersionN16), createdLogical.Version)
 			// The stored settings address the database as the bastion sees it, not as the forwarder
 			// rewrote it for the duration of the connection.
-			assert.Equal(t, topology.Database.Host, createdLogical.Host)
-			assert.Equal(t, topology.Database.Port, createdLogical.Port)
+			assert.Equal(t, getTopology(t).Database.Host, createdLogical.Host)
+			assert.Equal(t, getTopology(t).Database.Port, createdLogical.Port)
 			assert.True(t, createdLogical.SshTunnel.IsEnabled)
 
 			readResponse, err := tm.owner.Client.GetDatabaseWithResponse(t.Context(), createdDatabase.Id)
@@ -80,7 +81,7 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 
 	t.Run("creates a database over a private key tunnel", func(t *testing.T) {
 		tm := newTeam(t)
-		logical := newBastionedLogicalSettings(topology)
+		logical := newBastionedLogicalSettings(getTopology(t))
 		logical.SshTunnel.AuthType = new(apiclient.SshAuthTypePRIVATEKEY)
 		logical.SshTunnel.Password = nil
 		logical.SshTunnel.PrivateKey = new(readBastionTestKey(t))
@@ -94,7 +95,7 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 	// with a password.
 	t.Run("clears the stored private key when the auth type changes to password", func(t *testing.T) {
 		tm := newTeam(t)
-		logical := newBastionedLogicalSettings(topology)
+		logical := newBastionedLogicalSettings(getTopology(t))
 		logical.SshTunnel.AuthType = new(apiclient.SshAuthTypePRIVATEKEY)
 		logical.SshTunnel.Password = nil
 		logical.SshTunnel.PrivateKey = new(readBastionTestKey(t))
@@ -119,8 +120,8 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 			tm := newTeam(t)
 			recorder := startConnectionRecorder(t)
 			createdDatabase := tm.createDatabaseNamed(t, "Bastioned",
-				fromLogicalSettings(t, newBastionedLogicalSettings(topology)))
-			movedLogical := newBastionedLogicalSettings(topology)
+				fromLogicalSettings(t, newBastionedLogicalSettings(getTopology(t))))
+			movedLogical := newBastionedLogicalSettings(getTopology(t))
 			movedLogical.SshTunnel.Host = new(recorder.host)
 			movedLogical.SshTunnel.Port = new(recorder.port)
 			movedLogical.SshTunnel.Password = nil
@@ -141,7 +142,7 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 
 			requireInvalidField(t, updateResponse.StatusCode(), updateResponse.Body, "settings.password")
 			assert.Zero(t, recorder.getAcceptedCount())
-			assert.Equal(t, new(topology.Bastion.Host),
+			assert.Equal(t, new(getTopology(t).Bastion.Host),
 				getLogicalSettings(t, getDatabase(t, tm.owner, createdDatabase.Id)).SshTunnel.Host)
 		})
 
@@ -153,8 +154,8 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 			tm := newTeam(t)
 			member := tm.addMember(t, apiclient.AssignableWorkspaceRoleWORKSPACEMEMBER)
 			bastionPrivateKey := readBastionTestKey(t)
-			secondServer := startSecondPostgresBehindBastion(t, topology)
-			keyTunnelLogical := newBastionedLogicalSettings(topology)
+			secondServer := startSecondPostgresBehindBastion(t, getTopology(t))
+			keyTunnelLogical := newBastionedLogicalSettings(getTopology(t))
 			keyTunnelLogical.SshTunnel.AuthType = new(apiclient.SshAuthTypePRIVATEKEY)
 			keyTunnelLogical.SshTunnel.Password = nil
 			keyTunnelLogical.SshTunnel.PrivateKey = new(bastionPrivateKey)
@@ -187,16 +188,18 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 		tm := newTeam(t)
 		member := tm.addMember(t, apiclient.AssignableWorkspaceRoleWORKSPACEMEMBER)
 		bastionPrivateKey := readBastionTestKey(t)
-		keyTunnelLogical := newBastionedLogicalSettings(topology)
+		keyTunnelLogical := newBastionedLogicalSettings(getTopology(t))
 		keyTunnelLogical.SshTunnel.AuthType = new(apiclient.SshAuthTypePRIVATEKEY)
 		keyTunnelLogical.SshTunnel.Password = nil
 		keyTunnelLogical.SshTunnel.PrivateKey = new(encryptPrivateKey(t, bastionPrivateKey, "stored-passphrase"))
 		keyTunnelLogical.SshTunnel.PrivateKeyPassphrase = new("stored-passphrase")
 		createdDatabase := tm.createDatabaseNamed(t, "Bastioned by an encrypted key",
 			fromLogicalSettings(t, keyTunnelLogical))
+		movedBastion := getAnotherAddress(t, getTopology(t).Bastion)
 		movedLogical := keyTunnelLogical
 		movedLogical.Password = new(containers.PostgresPassword)
-		movedLogical.SshTunnel.Host = new(getAnotherNameOfLocalHost(t, topology.Bastion.Host))
+		movedLogical.SshTunnel.Host = new(movedBastion.Host)
+		movedLogical.SshTunnel.Port = new(movedBastion.Port)
 		movedLogical.SshTunnel.PrivateKey = new(bastionPrivateKey)
 		movedLogical.SshTunnel.PrivateKeyPassphrase = nil
 		update := toUpdate(createdDatabase)
@@ -213,7 +216,7 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 	t.Run("returns 400 invalid_request when a disabled tunnel with a moved host is turned on without the secrets",
 		func(t *testing.T) {
 			tm := newTeam(t)
-			logical := newLogicalSettings(server)
+			logical := newLogicalSettings(getServer(t))
 			logical.SshTunnel = newStoredSSHTunnel()
 			createdDatabase := tm.createDatabaseNamed(t, "Direct", fromLogicalSettings(t, logical))
 			movedLogical := getLogicalSettings(t, createdDatabase)
@@ -240,7 +243,7 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 		func(t *testing.T) {
 			tm := newTeam(t)
 			createdDatabase := tm.createDatabaseNamed(t, "Bastioned",
-				fromLogicalSettings(t, newBastionedLogicalSettings(topology)))
+				fromLogicalSettings(t, newBastionedLogicalSettings(getTopology(t))))
 			directLogical := getLogicalSettings(t, createdDatabase)
 			directLogical.SshTunnel.IsEnabled = false
 			update := toUpdate(createdDatabase)
@@ -256,14 +259,14 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 
 	t.Run("removes the ssh secrets when the tunnel is turned off with the password", func(t *testing.T) {
 		tm := newTeam(t)
-		logical := newLogicalSettings(server)
+		logical := newLogicalSettings(getServer(t))
 		logical.SshTunnel = newStoredSSHTunnel()
 		createdDatabase := tm.createDatabaseNamed(t, "Direct", fromLogicalSettings(t, logical))
 		// A database that answers both through a tunnel and directly needs a bastion on the host's
 		// network, and only the stored flag matters to this change.
 		tm.app.ExecuteSQL(t, "UPDATE databases_postgresql_logical SET ssh_is_enabled = TRUE WHERE database_id = ?",
 			createdDatabase.Id)
-		directLogical := newLogicalSettings(server)
+		directLogical := newLogicalSettings(getServer(t))
 		directLogical.SshTunnel = newDisabledSSHTunnel()
 		update := toUpdate(createdDatabase)
 		update.Settings = fromLogicalSettings(t, directLogical)
@@ -279,14 +282,14 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 	t.Run("keeps the tunnel settings in a copy of a bastioned database", func(t *testing.T) {
 		tm := newTeam(t)
 		createdDatabase := tm.createDatabaseNamed(t, "Bastioned to copy",
-			fromLogicalSettings(t, newBastionedLogicalSettings(topology)))
+			fromLogicalSettings(t, newBastionedLogicalSettings(getTopology(t))))
 
 		copiedDatabase := copyDatabase(t, tm.owner, createdDatabase.Id)
 
 		copiedTunnel := getLogicalSettings(t, copiedDatabase).SshTunnel
 		assert.True(t, copiedTunnel.IsEnabled)
-		assert.Equal(t, new(topology.Bastion.Host), copiedTunnel.Host)
-		assert.Equal(t, new(topology.Bastion.Port), copiedTunnel.Port)
+		assert.Equal(t, new(getTopology(t).Bastion.Host), copiedTunnel.Host)
+		assert.Equal(t, new(getTopology(t).Bastion.Port), copiedTunnel.Port)
 		assert.Equal(t, new(containers.SSHBastionUsername), copiedTunnel.Username)
 
 		testResponse, err := tm.owner.Client.TestDatabaseWithResponse(t.Context(), copiedDatabase.Id)
@@ -298,7 +301,7 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 	t.Run("returns 400 invalid_request naming the private key when private key auth carries only a password",
 		func(t *testing.T) {
 			tm := newTeam(t)
-			logical := newLogicalSettings(server)
+			logical := newLogicalSettings(getServer(t))
 			logical.SshTunnel = newExampleSSHTunnel()
 			logical.SshTunnel.AuthType = new(apiclient.SshAuthTypePRIVATEKEY)
 
@@ -314,7 +317,7 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 	// form only ever shows the chosen one, so nothing would surface it again.
 	t.Run("returns 400 invalid_request when a password tunnel also carries a private key", func(t *testing.T) {
 		tm := newTeam(t)
-		logical := newLogicalSettings(server)
+		logical := newLogicalSettings(getServer(t))
 		logical.SshTunnel = newExampleSSHTunnel()
 		logical.SshTunnel.PrivateKey = new("-----BEGIN OPENSSH PRIVATE KEY-----")
 
@@ -328,7 +331,7 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 
 	t.Run("returns 400 invalid_request naming the tunnel host when the tunnel has none", func(t *testing.T) {
 		tm := newTeam(t)
-		logical := newLogicalSettings(server)
+		logical := newLogicalSettings(getServer(t))
 		logical.SshTunnel = newExampleSSHTunnel()
 		logical.SshTunnel.Host = nil
 
@@ -359,6 +362,7 @@ func TestDatabaseSSHTunnel(t *testing.T) {
 	// which does not go through pgx, went through the bastion.
 	t.Run("creates a physical database behind a bastion with its version and cluster identity",
 		func(t *testing.T) {
+			testplatform.Require(t, "internal/modules/databases")
 			physicalTopology := containers.StartPhysicalPostgresBehindSSHBastion(t, "postgres:17")
 			tm := newTeam(t)
 			physical := newPhysicalSettings(physicalTopology.Database, apiclient.PhysicalBackupTypeFULL)
@@ -400,18 +404,19 @@ func encryptPrivateKey(t *testing.T, privateKey, passphrase string) string {
 	return string(pem.EncodeToMemory(encryptedBlock))
 }
 
-// getAnotherNameOfLocalHost gives a published container a second address, which the resource address
+// getAnotherAddress gives a published container a second address, which the resource address
 // comparison sees as a move while the connection still reaches the same container.
-func getAnotherNameOfLocalHost(t *testing.T, host string) string {
+func getAnotherAddress(t *testing.T, endpoint containers.Endpoint) containers.Endpoint {
 	t.Helper()
 
-	require.Contains(t, []string{"localhost", "127.0.0.1"}, host)
-
-	if host == "localhost" {
-		return "127.0.0.1"
+	if endpoint.Host == "localhost" {
+		return containers.Endpoint{Host: "127.0.0.1", Port: endpoint.Port}
+	}
+	if endpoint.Host == "127.0.0.1" {
+		return containers.Endpoint{Host: "localhost", Port: endpoint.Port}
 	}
 
-	return "localhost"
+	return containers.StartLoopbackForwarder(t, endpoint)
 }
 
 func newBastionTunnel(topology containers.BastionedDatabase) apiclient.SshTunnelSettings {

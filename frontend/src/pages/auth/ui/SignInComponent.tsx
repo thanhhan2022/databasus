@@ -3,7 +3,7 @@ import { useId } from 'react';
 import { type JSX, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 
-import { type PendingSignIn, userApi } from '@/entities/users';
+import { type PendingSignIn, type SignInAuthenticatorSetup, userApi } from '@/entities/users';
 import { OAuthSignInButtons } from '@/features/oauth-sign-in';
 import { useCloudflareTurnstile } from '@/pages/auth/model/useCloudflareTurnstile';
 import { CloudflareTurnstileWidget } from '@/pages/auth/ui/CloudflareTurnstileWidget';
@@ -15,19 +15,23 @@ import {
   GOOGLE_CLIENT_ID,
   IS_EMAIL_CONFIGURED,
 } from '@/shared/config';
-import { translateApiError } from '@/shared/i18n';
+import { getWebsitePageUrl, translateApiError, useLocale } from '@/shared/i18n';
 import { FormValidator } from '@/shared/lib/FormValidator';
 
 interface SignInComponentProps {
   onSwitchToSignUp?: () => void;
   onSwitchToResetPassword?: () => void;
   onCodeRequired?: (pendingSignIn: PendingSignIn) => void;
+  onAuthenticatorCodeRequired?: (pendingSignInId: string) => void;
+  onAuthenticatorSetupRequired?: (setup: SignInAuthenticatorSetup) => void;
 }
 
 export function SignInComponent({
   onSwitchToSignUp,
   onSwitchToResetPassword,
   onCodeRequired,
+  onAuthenticatorCodeRequired,
+  onAuthenticatorSetupRequired,
 }: SignInComponentProps): JSX.Element {
   const signInMutation = useSessionMutation({
     mutationFn: (parameters: Parameters<typeof userApi.signIn>) => userApi.signIn(...parameters),
@@ -88,6 +92,11 @@ export function SignInComponent({
         if (outcome.outcome === 'CODE_REQUIRED') {
           onCodeRequired?.({ pendingSignInId: outcome.pendingSignInId, email: outcome.email });
         }
+        if (outcome.outcome === 'AUTHENTICATOR_CODE_REQUIRED') {
+          onAuthenticatorCodeRequired?.(outcome.pendingSignInId);
+        }
+        if (outcome.outcome === 'AUTHENTICATOR_SETUP_REQUIRED')
+          onAuthenticatorSetupRequired?.(outcome);
       } catch (e) {
         if (!authOperation.isCurrent(operation)) return;
         setSignInError(e);
@@ -99,6 +108,7 @@ export function SignInComponent({
   };
   const controlId = useId();
   const { t } = useTranslation();
+  const { locale } = useLocale();
 
   const authOperation = useAuthOperation();
 
@@ -144,11 +154,23 @@ export function SignInComponent({
           }}
           type="email"
           error={
-            isEmailError
-              ? t('users.validation.emailInvalid')
-              : isEmailNotFound
-                ? translateApiError(signInError, t)
-                : undefined
+            isEmailError ? (
+              t('users.validation.emailInvalid')
+            ) : isEmailNotFound ? (
+              <Trans
+                i18nKey="users.signIn.emailNotFound"
+                components={{
+                  docsLink: (
+                    <a
+                      href={getWebsitePageUrl('passwordListAdmins', locale)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-accent underline-offset-2 hover:underline"
+                    />
+                  ),
+                }}
+              />
+            ) : undefined
           }
         />
       </div>
@@ -214,19 +236,23 @@ export function SignInComponent({
       )}
 
       <div className="mt-4 text-center text-sm text-muted">
-        <Trans
-          i18nKey="users.signIn.noAccount"
-          components={{
-            signUpLink: (
-              <button
-                type="button"
-                onClick={onSwitchToSignUp}
-                className="cursor-pointer font-medium text-accent hover:text-accent"
-              />
-            ),
-          }}
-        />
-        <br />
+        {onSwitchToSignUp && (
+          <>
+            <Trans
+              i18nKey="users.signIn.noAccount"
+              components={{
+                signUpLink: (
+                  <button
+                    type="button"
+                    onClick={onSwitchToSignUp}
+                    className="cursor-pointer font-medium text-accent hover:text-accent"
+                  />
+                ),
+              }}
+            />
+            <br />
+          </>
+        )}
         {IS_EMAIL_CONFIGURED && (
           <button
             type="button"

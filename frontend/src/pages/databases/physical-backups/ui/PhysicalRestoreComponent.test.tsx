@@ -41,6 +41,7 @@ const backup: PhysicalBackupListItem = {
   startLsn: '0/10000000',
   stopLsn: '1/0',
   hasGapBefore: false,
+  copies: [],
   sizeMb: 100,
   createdAt: '2026-10-10T03:00:00Z',
 };
@@ -79,7 +80,11 @@ const declareHeldTokenRequests = () => {
   return { heldRequests, requestBodies };
 };
 
-const issueToken = (token: string) => HttpResponse.json({ token }, { status: 201 });
+const issueToken = (token: string) =>
+  HttpResponse.json(
+    { token, expiresAt: '2026-10-18T12:00:00Z', postgresqlVersion: '17' },
+    { status: 201 },
+  );
 
 const refuse = (code: Parameters<typeof buildProblem>[0], status: number) =>
   HttpResponse.json(buildProblem(code, status), { status });
@@ -401,11 +406,15 @@ describe('PhysicalRestoreComponent commands', () => {
       (command) => command.textContent,
     );
 
-  const renderIssuedRestore = async (shownDatabase = buildDatabaseOfVersion('17')) => {
+  const renderIssuedRestore = async (
+    tokenVersion: '17' | '18' = '17',
+    shownDatabase = buildDatabaseOfVersion(tokenVersion),
+  ) => {
     server.use(
       mockApi.post('/physical-restore-tokens', 201, {
         token: RESTORE_TOKEN,
         expiresAt: '2026-10-18T12:00:00Z',
+        postgresqlVersion: tokenVersion,
       }),
     );
     renderScreen(<PhysicalRestoreComponent database={shownDatabase} onClose={() => {}} />);
@@ -424,7 +433,7 @@ describe('PhysicalRestoreComponent commands', () => {
   };
 
   it('uses edited paths and tools in Host preparation and startup instructions', async () => {
-    await renderIssuedRestore(buildDatabaseOfVersion('18'));
+    await renderIssuedRestore('18');
 
     await editField(restoreCopy.fields.restoreDirectory, './host restore');
     await editField(restoreCopy.fields.pgBinPath, '/opt/pg tools');
@@ -442,7 +451,7 @@ describe('PhysicalRestoreComponent commands', () => {
   it.each(['17', '18'] as const)(
     'uses the edited absolute path and image for Docker preparation and startup on PostgreSQL %s',
     async (version) => {
-      await renderIssuedRestore(buildDatabaseOfVersion(version));
+      await renderIssuedRestore(version);
       switchToDocker();
       const image = `postgres:${version}@sha256:abcdef`;
 
@@ -460,6 +469,18 @@ describe('PhysicalRestoreComponent commands', () => {
       );
     },
   );
+
+  it('uses the major the token names when the database has moved to another one', async () => {
+    await renderIssuedRestore('17', buildDatabaseOfVersion('18'));
+
+    switchToDocker();
+
+    await waitFor(() =>
+      expect(getShownCommands()).toEqual([
+        `curl -fsSL "${getScriptUrl()}" | sh -s -- --combine-image "postgres:17" "${getBundleUrl()}" "${DEFAULT_DIRECTORY}"`,
+      ]),
+    );
+  });
 
   it('replaces the host script with the image script after switching to Docker', async () => {
     await renderIssuedRestore();
@@ -552,7 +573,7 @@ describe('PhysicalRestoreComponent commands', () => {
   it.each(['17', '18'] as const)(
     'offers and uses postgres:%s by default with a database of that version',
     async (version) => {
-      await renderIssuedRestore(buildDatabaseOfVersion(version));
+      await renderIssuedRestore(version);
 
       switchToDocker();
 

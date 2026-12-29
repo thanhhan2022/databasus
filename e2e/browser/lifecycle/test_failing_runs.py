@@ -1,7 +1,7 @@
 import re
 from pathlib import Path
 
-from docker_wrapper import install_docker_wrapper_and_get_path
+from docker_wrapper import install_wrapper
 from lifecycle.run_cleanup import RunCleanup
 from probe_run import assert_failed_and_released, start_probe_run
 from public_command import PublicRun
@@ -10,7 +10,7 @@ PROBE_PASSWORD = "synthetic-account-password"
 PROBE_DATABASE_PASSWORD = "synthetic-database-password"
 BEARER_TOKEN = "synthetic-bearer-marker"
 STARTUP_FAILING_IMAGE = (
-    "postgres:18@sha256:3a4264520e121176619f54ff867d12774bc81e95e7b84db58d63bccdb6144b81"
+    "postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
 )
 
 
@@ -75,6 +75,7 @@ class TestFailingRuns:
         assert PROBE_DATABASE_PASSWORD not in output
         assert BEARER_TOKEN not in output
         assert "synthetic-restore-marker" not in output
+        assert "synthetic-session-marker" not in output
 
     def test_preserves_masked_logs_when_the_private_recovery_engine_stops_answering(
         self, probes_image: str
@@ -104,9 +105,7 @@ class TestFailingRuns:
     def test_fails_and_names_the_remains_when_a_resource_cannot_be_removed_after_every_scenario_passed(
         self, probes_image: str, tmp_path: Path, register_run_cleanup: RunCleanup
     ) -> None:
-        path_with_refusal = install_docker_wrapper_and_get_path(
-            tmp_path, '*" down "*) echo "removal refused"; exit 1;;'
-        )
+        path_with_refusal = install_wrapper(tmp_path, match=("down",), failure="removal refused")
 
         run = start_probe_run(
             probes_image,
@@ -131,8 +130,8 @@ class TestFailingRuns:
     def test_removes_everything_when_the_run_fails_outside_a_scenario(
         self, probes_image: str, tmp_path: Path
     ) -> None:
-        path_without_port = install_docker_wrapper_and_get_path(
-            tmp_path, '*" port browser "*) echo "port refused" >&2; exit 1;;'
+        path_without_port = install_wrapper(
+            tmp_path, match=("port browser",), failure="port refused"
         )
 
         assert_failed_and_released(

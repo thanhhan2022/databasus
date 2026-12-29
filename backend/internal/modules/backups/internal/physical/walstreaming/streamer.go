@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	pgphysical "databasus-backend/internal/engines/postgresql/physical"
 	"databasus-backend/internal/engines/postgresql/physical/walmath"
 	pgshared "databasus-backend/internal/engines/postgresql/shared"
 	"databasus-backend/internal/lib/background"
@@ -21,6 +22,7 @@ import (
 	"databasus-backend/internal/lib/database"
 	"databasus-backend/internal/modules/backups/internal/config"
 	"databasus-backend/internal/modules/backups/internal/physical/catalog"
+	"databasus-backend/internal/modules/backups/internal/storagewriteincidents"
 	"databasus-backend/internal/modules/databases"
 	"databasus-backend/internal/modules/storages"
 )
@@ -110,16 +112,21 @@ func (e *rapidFailureEscalator) reset() {
 }
 
 type WalStreamSpec struct {
-	ClaimID      uuid.UUID
-	Publication  config.PublicationFence
-	Clock        clock.Source
-	Transactor   *database.Transactor
-	ClientTools  pgshared.ClientTools
-	DatabaseID   uuid.UUID
-	SourceDB     databases.PostgresqlPhysicalConnectionSettings
-	StorageID    uuid.UUID
-	FileStore    storages.Module
-	BackupStatus BackupStatusRecorder
+	ClaimID     uuid.UUID
+	Publication config.PublicationFence
+	Clock       clock.Source
+	Transactor  *database.Transactor
+	ClientTools pgshared.ClientTools
+	DatabaseID  uuid.UUID
+	SourceDB    databases.PostgresqlPhysicalConnectionSettings
+	// SourceCluster is the current source cluster, whose identity SourceDB carries.
+	SourceCluster  *catalog.SourceCluster
+	SourceClusters *catalog.SourceClusters
+	StorageID      uuid.UUID
+	// ConfigStorageID is the selection of StorageID in the config's list.
+	ConfigStorageID uuid.UUID
+	FileStore       storages.Module
+	BackupStatus    BackupStatusRecorder
 
 	Databases StreamedDatabases
 
@@ -127,6 +134,7 @@ type WalStreamSpec struct {
 	MasterKey      *crypto.MasterKey
 	WalSegmentRepo *catalog.WalSegmentRepository
 	HistoryRepo    *catalog.WalHistoryRepository
+	Copies         *catalog.Copies
 
 	WalStreamSampleRepo *catalog.WalStreamSampleRepository
 
@@ -142,6 +150,9 @@ type WalStreamSpec struct {
 	ArchiveStalenessThreshold time.Duration
 
 	OnGapDetected func(gapStart, gapEnd walmath.LSN)
+
+	// WriteIncidents counts the WAL and history uploads the storage refuses and accepts.
+	WriteIncidents *storagewriteincidents.Service
 
 	OnSlotRebuilt func(ctx context.Context, reason string) error
 
@@ -182,6 +193,9 @@ type Streamer struct {
 	lowestQueuedSegmentMutex sync.Mutex
 	lowestQueuedSegment      *walPosition
 
+	// pendingForkRealignment is set and read only by the receiver supervision loop.
+	pendingForkRealignment *pgphysical.WalReceiverFork
+
 	latestProbe             atomic.Pointer[timedSlotProbe]
 	sourceIdentityMu        sync.Mutex
 	sourceIdentityErr       error
@@ -200,18 +214,22 @@ func NewStreamer(spec WalStreamSpec) *Streamer {
 		Publication: spec.Publication,
 		Clock:       spec.Clock, Transactor: spec.Transactor,
 		DatabaseID:          spec.DatabaseID,
+		SourceClusterID:     spec.SourceCluster.ID,
 		StorageID:           spec.StorageID,
+		ConfigStorageID:     spec.ConfigStorageID,
 		FileStore:           spec.FileStore,
 		BackupStatus:        spec.BackupStatus,
 		Encryption:          spec.Encryption,
 		MasterKey:           spec.MasterKey,
 		WalSegmentRepo:      spec.WalSegmentRepo,
+		Copies:              spec.Copies,
 		WalSegmentSizeBytes: walSegmentSizeBytes(spec.SourceDB),
 		ClientTools:         spec.ClientTools,
 		Version:             spec.SourceDB.Version,
 		Logger:              scopedLogger,
 		WatchDir:            watchDir,
 		OnGapDetected:       spec.OnGapDetected,
+		WriteIncidents:      spec.WriteIncidents,
 	})
 
 	supervisor := &Streamer{
@@ -257,6 +275,11 @@ func (s *Streamer) Run(ctx context.Context) error {
 	}
 
 	s.removePartials(ctx, logger)
+
+	if err := s.drainQueueOfPreviousSourceCluster(ctx, logger); err != nil {
+		return fmt.Errorf("archive the wal queue of the previous source cluster: %w", err)
+	}
+
 	s.recoverLocalSegmentsOnStartup(ctx, logger)
 
 	runs := background.New(background.Deps{Logger: logger})
@@ -325,6 +348,7 @@ func (s *Streamer) runReceivewalSupervision(ctx context.Context, logger *slog.Lo
 		s.clearRestartRequest()
 		s.removePartials(ctx, logger)
 		s.realignResumePath(ctx, logger)
+		s.applyPendingForkRealignment(ctx, logger)
 
 		isBackpressureStop := s.isBackpressureStopPending.Swap(false)
 
@@ -357,6 +381,16 @@ func (s *Streamer) runReceivewalSupervision(ctx context.Context, logger *slog.Lo
 
 			failureEscalator.reset()
 			mismatchEscalator.reset()
+
+			continue
+
+		case receiverForkRealignment:
+			s.pendingForkRealignment = receiverRun.Fork
+			mismatchEscalator.reset()
+
+			if !sleepCtx(ctx, receivewalRespawnBackoff) {
+				return nil
+			}
 
 			continue
 

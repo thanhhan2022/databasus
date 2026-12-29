@@ -22,22 +22,28 @@ func validateFullBackup(ctx context.Context, common CommonBackupSpec, streamResu
 
 // A valid FULL remains usable independently of separately archived timeline history.
 func uploadHistoryForTimelineSwitch(ctx context.Context, common CommonBackupSpec, timelineID int) {
-	if _, err := timelines.UploadHistoryFile(ctx, timelines.HistoryUploadSpec{
-		Publication: common.Publication,
-		TimelineID:  timelineID,
-		FileStore:   common.FileStore,
-		SourceDB:    common.SourceDB,
-		StorageID:   common.StorageID,
-		HistoryRepo: common.HistoryRepo, Clock: common.Clock, Transactor: common.Transactor,
-		Encryption: common.Encryption,
-		MasterKey:  common.MasterKey,
-		Logger:     common.Logger,
-	}); err != nil {
+	if _, err := timelines.UploadHistoryFile(ctx, newHistoryUploadSpec(common, timelineID)); err != nil {
 		common.Logger.WarnContext(
 			ctx,
 			"history upload failed; full stays completed",
 			slog.Any("timeline_id", timelineID),
 			slog.Any("error", err),
 		)
+	}
+}
+
+func newHistoryUploadSpec(common CommonBackupSpec, timelineID int) timelines.HistoryUploadSpec {
+	return timelines.HistoryUploadSpec{
+		Publication:     common.Publication,
+		TimelineID:      timelineID,
+		SourceClusterID: common.SourceClusterID,
+		FileStore:       common.FileStore,
+		SourceDB:        common.SourceDB,
+		StorageID:       common.StorageID, ConfigStorageID: common.ConfigStorageID,
+		HistoryRepo: common.HistoryRepo, Copies: common.Copies, Clock: common.Clock, Transactor: common.Transactor,
+		Encryption:     common.Encryption,
+		MasterKey:      common.MasterKey,
+		WriteIncidents: common.WriteIncidents,
+		Logger:         common.Logger,
 	}
 }

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"testing"
 	"time"
@@ -13,14 +14,22 @@ import (
 func serveTestApp(t *testing.T, application *App) (string, context.CancelFunc, <-chan error) {
 	t.Helper()
 
+	return serveWithLogs(t, application, io.Discard)
+}
+
+func serveWithLogs(t *testing.T, application *App, logs io.Writer) (string, context.CancelFunc, <-chan error) {
+	t.Helper()
 	addresses := make(chan string, 1)
-	application.logger = slog.New(slog.NewJSONHandler(serverAddressWriter{addresses: addresses}, nil))
+	application.logger = slog.New(
+		slog.NewJSONHandler(io.MultiWriter(logs, serverAddressWriter{addresses: addresses}), nil),
+	)
 	serveContext, stopServing := context.WithCancel(t.Context())
 	serveErrors := make(chan error, 1)
 	serveDone := make(chan struct{})
 
 	go func() {
-		serveErrors <- application.Serve(serveContext, "127.0.0.1:0")
+		_, err := application.Serve(serveContext, "127.0.0.1:0")
+		serveErrors <- err
 		close(serveDone)
 	}()
 	t.Cleanup(func() {

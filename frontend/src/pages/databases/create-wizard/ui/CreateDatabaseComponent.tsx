@@ -8,12 +8,15 @@ import {
   type Database,
   type DatabaseCreateDraft,
   DatabaseType,
+  type ManagedPostgresqlProvider,
   type PhysicalDatabaseBackupType,
+  applyLimitedUserCredentials,
   changeDatabaseCreateDraftType,
   createDefaultDatabaseSettings,
   databaseApi,
   isPostgresType,
 } from '@/entities/databases';
+import { useIsDesktop } from '@/entities/users';
 import { DatabaseConnectionForm } from '@/features/database-connection';
 import type { PhysicalBackupConfigDraft } from '@/pages/databases/backup-config/model/PhysicalBackupConfigDraft';
 import { toPhysicalBackupConfigInputFromDraft } from '@/pages/databases/backup-config/model/toPhysicalBackupConfigInputFromDraft';
@@ -78,6 +81,7 @@ export const CreateDatabaseComponent = ({
 
   const { t } = useTranslation();
   const notify = useFeedback();
+  const isDesktop = useIsDesktop();
   const [isCompleting, setIsCompleting] = useState(false);
   const [createdDatabase, setCreatedDatabase] = useState<Database>();
   const [isBackupConfigAcknowledged, setIsBackupConfigAcknowledged] = useState(false);
@@ -90,6 +94,9 @@ export const CreateDatabaseComponent = ({
     PhysicalDatabaseBackupType | undefined
   >();
   const [draft, setDraft] = useState(() => createInitialDraft(workspaceId));
+  const [managedPostgresqlProvider, setManagedPostgresqlProvider] = useState<
+    ManagedPostgresqlProvider | undefined
+  >();
 
   const [step, setStep] = useState<
     | 'base-info'
@@ -199,7 +206,9 @@ export const CreateDatabaseComponent = ({
 
   const physicalBackupType = getPhysicalBackupType(draft);
   const isPhysical = physicalBackupType !== undefined;
-  const isPostgres = isPostgresType(draft.settings.type);
+  const canChooseBackupType = (type: DatabaseType, provider?: ManagedPostgresqlProvider) =>
+    !isDesktop && !provider && isPostgresType(type);
+
   const completionAlert = completionError !== undefined && (
     <Alert
       className="mb-5"
@@ -217,10 +226,14 @@ export const CreateDatabaseComponent = ({
         <EditDatabaseBaseInfoComponent
           name={draft.name}
           type={draft.settings.type}
+          managedProvider={managedPostgresqlProvider}
           continueButtonText={t('common.actions.continue')}
-          onContinue={(name, type) => {
+          onContinue={(name, type, managedProvider) => {
             setDraft({ ...acceptDatabaseType(type), name });
-            setStep(isPostgresType(type) ? 'postgres-backup-type' : 'db-settings');
+            setManagedPostgresqlProvider(managedProvider);
+            setStep(
+              canChooseBackupType(type, managedProvider) ? 'postgres-backup-type' : 'db-settings',
+            );
           }}
         />
       </div>
@@ -246,12 +259,19 @@ export const CreateDatabaseComponent = ({
       <DatabaseConnectionForm
         draft={draft}
         onDraftChange={setDraft}
+        managedPostgresqlProvider={managedPostgresqlProvider}
         submitLabel={t('common.actions.continue')}
         secondaryActions={
           <Button
             className="mr-auto !h-auto min-h-8 max-w-full !whitespace-normal"
             variant="outline"
-            onClick={() => setStep(isPostgres ? 'postgres-backup-type' : 'base-info')}
+            onClick={() =>
+              setStep(
+                canChooseBackupType(draft.settings.type, managedPostgresqlProvider)
+                  ? 'postgres-backup-type'
+                  : 'base-info',
+              )
+            }
           >
             {t('common.actions.back')}
           </Button>
@@ -272,11 +292,7 @@ export const CreateDatabaseComponent = ({
         onLimitedUserCreated={(limitedUser) => {
           setDraft({
             ...draft,
-            settings: {
-              ...draft.settings,
-              username: limitedUser.username,
-              password: limitedUser.password,
-            },
+            settings: applyLimitedUserCredentials(draft.settings, limitedUser),
           });
           setStep('backup-config');
         }}

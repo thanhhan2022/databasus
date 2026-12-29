@@ -8,7 +8,7 @@ Defines which PostgreSQL sources can be backed up physically, how Databasus reac
 
 ### Requirement: Physical backups require PostgreSQL 17 or later
 
-Databasus SHALL accept a physical backup configuration only for a source running PostgreSQL 17 or later. Incremental backups, and combining them on restore, exist only from that release. For an older source, the connection setup SHALL refuse the configuration with a message that points to logical backups, which cover the same data.
+Databasus SHALL accept a physical backup configuration only for a source running PostgreSQL 17 or later, on a major for which it ships the physical backup clients. Incremental backups, and combining them on restore, exist only from PostgreSQL 17. For a source from PostgreSQL 12 to 16, the connection setup SHALL refuse the configuration with a message that points to logical backups, which cover the same data. A source below PostgreSQL 12, which logical backups do not accept either, SHALL be refused as an unsupported version without that suggestion. For a source newer than every shipped client, the connection setup SHALL refuse the configuration with a message that names the version found and the versions physical backups support: PostgreSQL 17 up to the newest shipped client.
 
 #### Scenario: PostgreSQL 16 source
 
@@ -16,10 +16,28 @@ Databasus SHALL accept a physical backup configuration only for a source running
 - **THEN** the setup is refused
 - **AND** the message says physical backups need PostgreSQL 17 or later and suggests a logical backup
 
+#### Scenario: PostgreSQL 11 source
+
+- **WHEN** a user sets up a physical backup of a PostgreSQL 11 source
+- **THEN** the setup is refused
+- **AND** the message reports version 11 and names PostgreSQL 17 to 19 as the supported versions, without suggesting a logical backup
+
 #### Scenario: PostgreSQL 17 source
 
 - **WHEN** a user sets up a physical backup of a PostgreSQL 17 source that meets the other preconditions
 - **THEN** the setup is accepted
+
+#### Scenario: PostgreSQL 19 source
+
+- **WHEN** a user sets up a physical backup of a PostgreSQL 19 source that meets the other preconditions
+- **THEN** the setup is accepted
+- **AND** full backups, incremental backups and the WAL stream run with the PostgreSQL 19 clients
+
+#### Scenario: Source newer than every shipped client
+
+- **WHEN** a user sets up a physical backup of a PostgreSQL 20 source while the newest shipped clients serve PostgreSQL 19
+- **THEN** the setup is refused
+- **AND** the message reports version 20 and names PostgreSQL 17 to 19 as the supported versions
 
 ### Requirement: Incremental backups require WAL summarization on the source
 
@@ -103,3 +121,36 @@ Every full and incremental backup SHALL be stored together with a backup manifes
 
 - **WHEN** an incremental backup starts
 - **THEN** it is taken against the manifest stored with its parent
+
+### Requirement: Neon sources are refused for physical backups
+
+Neon accepts no physical replication connections, so a physical backup of a Neon database cannot run, and a missing `pg_hba.conf` entry is not a cause the user can fix. A physical PostgreSQL database whose host is `neon.tech` or a name under it SHALL be refused before Databasus opens any connection for it, to the source or to an SSH bastion:
+
+- testing unsaved physical settings SHALL answer that the test failed with the reason `PHYSICAL_REPLICATION_UNSUPPORTED`;
+- creating a physical database or updating one to such a host SHALL be refused with `400` and the code `database_connection_failed`, whose detail says that Neon supports only logical backups, and SHALL save nothing.
+
+This SHALL hold with or without an SSH tunnel, judged by the configured source host. The form SHALL explain the reason in the interface language: Neon supports only logical backups, and the database should be added with the logical backup type. The explanation SHALL NOT suggest editing `pg_hba.conf` or enabling replication in the provider console. Hosts outside `neon.tech` SHALL be handled as before.
+
+#### Scenario: A Neon host in the physical form
+
+- **WHEN** a user tests physical settings whose host is `ep-young-dew-123456.c-8.us-east-2.aws.neon.tech`
+- **THEN** the test fails with the reason `PHYSICAL_REPLICATION_UNSUPPORTED`
+- **AND** Databasus opens no connection to that host
+- **AND** the form says that Neon supports only logical backups and suggests the logical backup type
+
+#### Scenario: A Neon host behind an SSH tunnel
+
+- **WHEN** a user tests physical settings whose host is under `neon.tech` and whose SSH tunnel points at a bastion
+- **THEN** the test fails with the reason `PHYSICAL_REPLICATION_UNSUPPORTED`
+- **AND** Databasus opens no connection to the bastion
+
+#### Scenario: Saving a physical database on Neon
+
+- **WHEN** a member creates a physical database whose host is under `neon.tech`, or updates a saved physical database to such a host
+- **THEN** the answer is `400` with the code `database_connection_failed` and a detail saying that Neon supports only logical backups
+- **AND** no database is created, and the saved database keeps its previous settings
+
+#### Scenario: A host that only resembles Neon
+
+- **WHEN** a user tests physical settings whose host is `neon.tech.example.com`
+- **THEN** the test connects to the source as for any other host

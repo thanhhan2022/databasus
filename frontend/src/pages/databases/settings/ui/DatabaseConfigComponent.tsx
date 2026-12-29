@@ -8,24 +8,35 @@ import {
   toLogicalBackupConfigInput,
   toPhysicalBackupConfigInput,
 } from '@/entities/backup-configs';
-import { type Database, DatabaseType, databaseApi } from '@/entities/databases';
+import {
+  ConnectionErrorCode,
+  type Database,
+  DatabaseType,
+  databaseApi,
+  isPostgresType,
+  isSlotWalLimitMissingError,
+} from '@/entities/databases';
+import { useIsDesktop } from '@/entities/users';
+import { SlotWalLimitDialog } from '@/features/database-connection';
 import { EditLogicalBackupConfigSection } from '@/pages/databases/backup-config/ui/EditLogicalBackupConfigSection';
 import { EditPhysicalBackupConfigSection } from '@/pages/databases/backup-config/ui/EditPhysicalBackupConfigSection';
 import { ShowLogicalBackupConfigComponent } from '@/pages/databases/backup-config/ui/ShowLogicalBackupConfigComponent';
 import { ShowPhysicalBackupConfigComponent } from '@/pages/databases/backup-config/ui/ShowPhysicalBackupConfigComponent';
 import { StorageCleanupNotice } from '@/pages/databases/backup-config/ui/StorageCleanupNotice';
-import { useBackupCleanup } from '@/pages/databases/backup-config/ui/useBackupCleanup';
 import { useBackupConfigLoad } from '@/pages/databases/backup-config/ui/useBackupConfigLoad';
+import { useBackupStorageProgress } from '@/pages/databases/backup-config/ui/useBackupStorageProgress';
 import {
   EditHealthcheckConfigComponent,
   ShowHealthcheckConfigComponent,
 } from '@/pages/databases/healthcheck/ui';
+import type { SlotWalLimitNoticePlace } from '@/pages/databases/settings/model/SlotWalLimitNoticePlace';
 import { DatabaseSettingsSection } from '@/pages/databases/settings/ui/DatabaseSettingsSection';
 import { DatabaseTransferDialogComponent } from '@/pages/databases/settings/ui/DatabaseTransferDialogComponent';
 import { EditDatabaseConnectionSection } from '@/pages/databases/settings/ui/EditDatabaseConnectionSection';
 import { EditDatabaseNotifiersSection } from '@/pages/databases/settings/ui/EditDatabaseNotifiersSection';
 import { ShowDatabaseNotifiersComponent } from '@/pages/databases/settings/ui/show/ShowDatabaseNotifiersComponent';
 import { ShowDatabaseSpecificDataComponent } from '@/pages/databases/settings/ui/show/ShowDatabaseSpecificDataComponent';
+import { SlotWalLimitSettingsNotice } from '@/pages/databases/settings/ui/SlotWalLimitSettingsNotice';
 import { EditIconButton } from '@/pages/databases/ui/EditIconButton';
 import { EditVerificationConfigComponent } from '@/pages/databases/verification/ui/EditVerificationConfigComponent';
 import { ShowVerificationConfigComponent } from '@/pages/databases/verification/ui/ShowVerificationConfigComponent';
@@ -79,6 +90,7 @@ export const DatabaseConfigComponent = ({
   });
 
   const { t } = useTranslation();
+  const isServer = !useIsDesktop();
   const notify = useFeedback();
   const isActive = useSessionGuard();
   const databaseNameId = useId();
@@ -105,10 +117,19 @@ export const DatabaseConfigComponent = ({
   });
   const [actionError, setActionError] = useState<unknown>();
   const [connectionFailureReason, setConnectionFailureReason] = useState<string>();
+  const [slotWalLimitNoticePlace, setSlotWalLimitNoticePlace] = useState<SlotWalLimitNoticePlace>();
+  const [isSlotWalLimitDialogOpen, setIsSlotWalLimitDialogOpen] = useState(false);
 
   const clearActionFailure = () => {
     setActionError(undefined);
     setConnectionFailureReason(undefined);
+    setSlotWalLimitNoticePlace(undefined);
+  };
+
+  const showSlotWalLimitNotice = (place: SlotWalLimitNoticePlace) => {
+    setActionError(undefined);
+    setConnectionFailureReason(undefined);
+    setSlotWalLimitNoticePlace(place);
   };
 
   const copyDatabase = () => {
@@ -138,12 +159,24 @@ export const DatabaseConfigComponent = ({
       });
   };
 
-  const testConnection = () => {
-    clearActionFailure();
-    testDatabaseMutation
+  // The notice of a missing slot WAL limit stays while the test runs, because the slot WAL limit
+  // dialog reruns this test and stays open over it while the limit is still missing.
+  const testConnection = async () => {
+    setActionError(undefined);
+    setConnectionFailureReason(undefined);
+
+    await testDatabaseMutation
       .mutateAsync([database.id])
       .then((testResult) => {
         if (!isActive()) return;
+
+        if (testResult.reason === ConnectionErrorCode.NoSlotWalLimit) {
+          setSlotWalLimitNoticePlace((place) => place ?? 'action');
+          return;
+        }
+
+        setSlotWalLimitNoticePlace(undefined);
+        setIsSlotWalLimitDialogOpen(false);
 
         if (!testResult.isConnected) {
           setConnectionFailureReason(testResult.error ?? '');
@@ -159,7 +192,11 @@ export const DatabaseConfigComponent = ({
         });
       })
       .catch((e: unknown) => {
-        if (isActive()) setActionError(e);
+        if (!isActive()) return;
+
+        setSlotWalLimitNoticePlace(undefined);
+        setIsSlotWalLimitDialogOpen(false);
+        setActionError(e);
       })
       .finally(() => {
         if (isActive()) testDatabaseMutation.reset();
@@ -218,22 +255,29 @@ export const DatabaseConfigComponent = ({
       .mutateAsync([database.id, { ...database, name: nameDraft }])
       .then(acceptSavedDatabase)
       .catch((e: unknown) => {
-        if (isActive()) setActionError(e);
+        if (!isActive()) return;
+
+        if (isSlotWalLimitMissingError(e)) {
+          showSlotWalLimitNotice('action');
+        } else {
+          setActionError(e);
+        }
       })
       .finally(() => {
         if (isActive()) updateDatabaseMutation.reset();
       });
   };
 
-  const { cleanup, cleanupError, retryCleanup } = useBackupCleanup({
-    databaseId: database.id,
-    workspaceId: database.workspaceId,
-    initial: backupConfig?.cleanup,
-    revision: backupConfigRevision,
-  });
+  const { cleanup, storages, completedBackupCount, progressError, retryProgress } =
+    useBackupStorageProgress({
+      databaseId: database.id,
+      workspaceId: database.workspaceId,
+      initial: backupConfig,
+      revision: backupConfigRevision,
+    });
 
   const isPhysicalDatabase = database.settings.type === DatabaseType.POSTGRES_PHYSICAL;
-  const isLogicalDatabase = database.settings.type === DatabaseType.POSTGRES_LOGICAL;
+  const isVerifiableDatabase = isServer && isPostgresType(database.settings.type);
   const isSectionEditable = isCanManageDBs && editingSection === undefined;
   const isNameUnsaved = nameDraft !== database.name;
   const physicalBackupConfig =
@@ -246,17 +290,28 @@ export const DatabaseConfigComponent = ({
       : actionError !== undefined
         ? translateApiError(actionError, t)
         : undefined;
-  const actionFailureAlert = actionFailureMessage !== undefined && (
-    <Alert
-      className="mt-4"
-      color="danger"
-      icon={<CircleAlert aria-hidden size={16} className="inline-block shrink-0 align-middle" />}
-      title={actionFailureMessage}
-      withCloseButton
-      closeButtonLabel={t('common.actions.close')}
-      onClose={clearActionFailure}
+  const renderSlotWalLimitNotice = () => (
+    <SlotWalLimitSettingsNotice
+      isEditor={isCanManageDBs}
+      onOpenDialog={() => setIsSlotWalLimitDialogOpen(true)}
     />
   );
+  const actionFailureAlert =
+    slotWalLimitNoticePlace === 'action'
+      ? renderSlotWalLimitNotice()
+      : actionFailureMessage !== undefined && (
+          <Alert
+            className="mt-4"
+            color="danger"
+            icon={
+              <CircleAlert aria-hidden size={16} className="inline-block shrink-0 align-middle" />
+            }
+            title={actionFailureMessage}
+            withCloseButton
+            closeButtonLabel={t('common.actions.close')}
+            onClose={clearActionFailure}
+          />
+        );
 
   return (
     <div className="relative w-full rounded-md bg-surface p-3 shadow sm:p-5">
@@ -379,8 +434,8 @@ export const DatabaseConfigComponent = ({
                 storageCleanupNotice={
                   <StorageCleanupNotice
                     cleanup={cleanup}
-                    error={cleanupError}
-                    onRetry={retryCleanup}
+                    error={progressError}
+                    onRetry={retryProgress}
                   />
                 }
               />
@@ -393,8 +448,8 @@ export const DatabaseConfigComponent = ({
                 storageCleanupNotice={
                   <StorageCleanupNotice
                     cleanup={cleanup}
-                    error={cleanupError}
-                    onRetry={retryCleanup}
+                    error={progressError}
+                    onRetry={retryProgress}
                   />
                 }
               />
@@ -404,16 +459,20 @@ export const DatabaseConfigComponent = ({
               database={database}
               backupConfig={physicalBackupConfig}
               cleanup={cleanup}
-              cleanupError={cleanupError}
-              onRetryCleanup={retryCleanup}
+              storages={storages}
+              completedBackupCount={completedBackupCount}
+              progressError={progressError}
+              onRetryProgress={retryProgress}
             />
           ) : logicalBackupConfig ? (
             <ShowLogicalBackupConfigComponent
               database={database}
               backupConfig={logicalBackupConfig}
               cleanup={cleanup}
-              cleanupError={cleanupError}
-              onRetryCleanup={retryCleanup}
+              storages={storages}
+              completedBackupCount={completedBackupCount}
+              progressError={progressError}
+              onRetryProgress={retryProgress}
             />
           ) : (
             backupConfigError === undefined && <Loader role="status" />
@@ -434,14 +493,22 @@ export const DatabaseConfigComponent = ({
           )}
         </DatabaseSettingsSection>
 
-        {isLogicalDatabase && (
+        {isVerifiableDatabase && (
           <DatabaseSettingsSection
             title={t('databases.config.sections.restoreVerification')}
             isEditable={isSectionEditable}
             onEdit={() => startEdit('verification')}
           >
             {editingSection === 'verification' ? (
-              <EditVerificationConfigComponent databaseId={database.id} onClose={closeSection} />
+              <EditVerificationConfigComponent
+                databaseId={database.id}
+                physicalBackupType={
+                  database.settings.type === DatabaseType.POSTGRES_PHYSICAL
+                    ? database.settings.backupType
+                    : undefined
+                }
+                onClose={closeSection}
+              />
             ) : (
               <ShowVerificationConfigComponent databaseId={database.id} />
             )}
@@ -459,6 +526,18 @@ export const DatabaseConfigComponent = ({
               database={database}
               onCancel={closeSection}
               onSaved={acceptSavedDatabase}
+              onSlotWalLimitMissingChange={(isSlotWalLimitMissing) => {
+                if (isSlotWalLimitMissing) {
+                  showSlotWalLimitNotice('notifiers');
+                } else {
+                  setSlotWalLimitNoticePlace((place) =>
+                    place === 'notifiers' ? undefined : place,
+                  );
+                }
+              }}
+              slotWalLimitNotice={
+                slotWalLimitNoticePlace === 'notifiers' && renderSlotWalLimitNotice()
+              }
             />
           ) : (
             <ShowDatabaseNotifiersComponent database={database} />
@@ -473,7 +552,7 @@ export const DatabaseConfigComponent = ({
           <Button
             variant="filled"
             className="w-full sm:mr-1 sm:w-auto"
-            onClick={testConnection}
+            onClick={() => void testConnection()}
             loading={isTestingConnection}
             disabled={isTestingConnection}
             aria-busy={isTestingConnection}
@@ -522,6 +601,18 @@ export const DatabaseConfigComponent = ({
         </div>
       )}
 
+      {isSlotWalLimitDialogOpen && (
+        <SlotWalLimitDialog
+          target={{
+            workspaceId: database.workspaceId,
+            databaseId: database.id,
+            settings: database.settings,
+          }}
+          onCheckAgain={testConnection}
+          onClose={() => setIsSlotWalLimitDialogOpen(false)}
+        />
+      )}
+
       {isShowCopyConfirm && (
         <ConfirmationComponent
           onConfirm={copyDatabase}
@@ -545,7 +636,7 @@ export const DatabaseConfigComponent = ({
       {isShowTransferDialog && (
         <DatabaseTransferDialogComponent
           database={database}
-          currentStorageId={backupConfig?.storageId ?? undefined}
+          currentStorageIds={backupConfig?.storages.map((storage) => storage.storageId) ?? []}
           onClose={() => setIsShowTransferDialog(false)}
           onTransferred={() => {
             if (isActive()) setIsShowTransferDialog(false);

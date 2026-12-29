@@ -53,6 +53,7 @@ const database: components['schemas']['Database'] = {
 const failedVerification: components['schemas']['Verification'] = {
   id: 'failed-verification',
   databaseId: database.id,
+  method: 'LOGICAL',
   backupId: 'backup-id',
   trigger: 'MANUAL',
   status: 'FAILED',
@@ -100,7 +101,8 @@ test.use({
         body: {
           cleanup: { pendingFileCount: 0, failedFileCount: 0 },
           databaseId: database.id,
-          storageId: null,
+          storages: [],
+          completedBackupCount: 0,
           isBackupsEnabled: false,
           encryption: 'NONE',
           settings: {
@@ -133,6 +135,7 @@ test.use({
           intervalMinutes: 1,
           failedAttemptsBeforeUnavailable: 3,
           attemptRetentionDays: 7,
+          shouldConfirmEnabling: false,
         },
       }),
       apiResponse({

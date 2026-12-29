@@ -218,7 +218,7 @@ A reset requested while an upgraded account still holds the placeholder address 
 
 ### Requirement: Sign-in explains refusals without disclosing other accounts
 
-A failed password sign-in SHALL distinguish an unknown email address, an incorrect password, incomplete registration and an account with no password. The response SHALL carry a stable, specific error code for its cause. These refusals SHALL answer 401 and SHALL issue no access token. An account without a password SHALL be refused cleanly and SHALL leave the instance serving other requests.
+A failed password sign-in SHALL distinguish an unknown email address, an incorrect password and an account with no password. The response SHALL carry a stable, specific error code for its cause. These refusals SHALL answer 401 and SHALL issue no access token. An account without a password SHALL be refused cleanly and SHALL leave the instance serving other requests.
 
 For an account with no password, the response SHALL distinguish guidance to use Google, GitHub, either provider, or neither provider. A provider SHALL be recommended only when it is linked to that account and configured on the instance. A stored password SHALL remain usable regardless of linked OAuth providers.
 
@@ -245,8 +245,8 @@ A failed sign-in SHALL NOT disclose another account's address, suggest the `admi
 
 #### Scenario: Invited account that has not finished sign-up
 
-- **WHEN** somebody signs in with the address of an account that was invited and has not finished sign-up
-- **THEN** the response identifies incomplete registration rather than an incorrect password or a missing password
+- **WHEN** a live workspace invitation link exists and somebody signs in with an address that has no account
+- **THEN** the response is the unknown-address refusal, as for any address without an account
 
 #### Scenario: Deactivated account with a wrong password
 
@@ -298,7 +298,7 @@ The listing SHALL be available only to a caller who can already execute commands
 
 ### Requirement: Setting up and recovering an instance are documented
 
-The product documentation SHALL describe how an instance gets its administrator - the first account created on it - and SHALL describe how to create an account from the host console, how to reset an administrator password and how to recover a forgotten administrator address, in the same place and in every language the documentation ships. The description of account creation SHALL say that the first account created from the console on an empty instance becomes its administrator, that a repeated run with the same address and role changes nothing, and that the password is then rotated with the console reset. The public documentation SHALL also answer the question of what to do when the administrator address or password is lost, and link to those steps.
+The product documentation SHALL describe how an instance gets its administrator - the first account created on it - and SHALL describe how to create an account from the host console, how to reset an administrator password and how to recover a forgotten administrator address, in the same place and in every language the documentation ships. The description of account creation SHALL say that the first account created from the console on an empty instance becomes its administrator. It SHALL identify the console command for changing passwords. The public documentation SHALL also answer the question of what to do when the administrator address or password is lost, and link to those steps.
 
 Documented command examples SHALL NOT present `admin` as the address an owner is expected to use, and the documentation SHALL NOT describe the instance as holding a user named `admin`. Where the placeholder address is mentioned at all, it SHALL be as the account an instance created before this change still carries until its owner replaces it.
 
@@ -310,26 +310,37 @@ Documented command examples SHALL NOT present `admin` as the address an owner is
 
 #### Scenario: An operator automates the first administrator
 
-- **WHEN** an operator who deploys instances from scripts reads the published password documentation in any of the six published languages
+- **WHEN** an operator who deploys instances from scripts reads the published password documentation in any published language
 - **THEN** it shows the command that creates an account from the console with its parameters
-- **AND** it says the command changes nothing when run again for the same account, and that the password is rotated with the reset command
+- **AND** it points to `--new-password` for password changes
 
 #### Scenario: Reading about roles
 
-- **WHEN** a reader consults the access-management documentation in any of the six published languages
+- **WHEN** a reader consults the access-management documentation in any published language
 - **THEN** it describes the first account created on the instance as its administrator, without claiming that account's address is `admin`
 
 ### Requirement: An operator can create an account from the host
 
-An operator with shell access to the running instance SHALL be able to create an account by running a console command that takes the account's email address, its password and its role, administrator or member, and optionally a display name. When no display name is given, the account SHALL be named after the part of its address before the `@`.
+An operator with shell access to the running instance SHALL be able to create an account by supplying a valid email address and a role, administrator or member. The password and display name SHALL be optional. Without a display name the account SHALL use the part of its address before the `@`.
 
-The created account SHALL be active and hold the given password at once: it SHALL sign in with that address and password without completing any registration or invitation step, and the console password reset SHALL change its password the way it does for any other account.
+The created account SHALL be active and accept its supplied or generated password at once without registration or invitation. The console password reset SHALL work as for any other account. Creation SHALL work even when open registration is disabled.
 
-The command SHALL create the account whether or not the instance allows open registration.
+The command SHALL refuse an invalid address, a supplied password shorter than eight characters or a missing or invalid role, including on an empty instance.
 
-The command SHALL refuse, creating nothing, when the address is not a syntactically valid email address, when the password is shorter than eight characters, or when the role is missing or is neither administrator nor member.
+On creation the confirmation SHALL show the saved display name, email and role, marking the bootstrap administrator as root. Every account the command creates SHALL be recorded in the audit log with its address and role, and the entry SHALL say that the account was created from the host console.
 
-Every account the command creates SHALL be recorded in the audit log with its address and role, and the entry SHALL say that the account was created from the host console.
+#### Scenario: The first administrator receives a generated password
+
+- **WHEN** an operator runs `--create-user --email=ops@example.com --role=admin` on an instance with no accounts
+- **THEN** the account named `ops` becomes the sole bootstrap administrator
+- **AND** the output shows the name `ops`, email `ops@example.com`, administrator role, root status and generated password
+- **AND** the owner can sign in with those credentials
+
+#### Scenario: An operator supplies the owner's name and password
+
+- **WHEN** the operator provides a valid email, name, password and `--role=admin` on an empty instance
+- **THEN** the first administrator has that name and can sign in with the supplied password
+- **AND** the confirmation shows the saved name, email, administrator role and root status without echoing the password
 
 #### Scenario: Provisioning an administrator on an instance that already holds accounts
 
@@ -355,8 +366,13 @@ Every account the command creates SHALL be recorded in the audit log with its ad
 
 #### Scenario: Refusing invalid input
 
-- **WHEN** an operator runs the command with a value that is not an email address, a password of seven characters, no role, or a role other than administrator or member such as `owner`
+- **WHEN** an operator supplies an invalid address, a seven-character password, no role or an unsupported role such as `owner`
 - **THEN** the command fails, says what is wrong, and no account is created
+
+#### Scenario: An explicitly empty value is invalid
+
+- **WHEN** an operator supplies `--password=` or `--role=` with an otherwise valid first-account command
+- **THEN** the command fails, identifies the invalid argument, creates no account and prints no generated password
 
 ### Requirement: An account created from the host claims an empty instance under the first-account rule
 
@@ -386,13 +402,13 @@ When the command and a registration create the first account at the same moment,
 
 ### Requirement: Creating the same account from the host again changes nothing
 
-Running the command for an address that already belongs to an active account holding the requested role and a password SHALL succeed. It SHALL report that the account already exists, that nothing changed and that its password was not changed, and SHALL leave that account's password, name and sessions untouched. A deployment can therefore run the command on every rollout.
+Outside recovery, running the command for an address that already belongs to an active account holding the requested role and a password SHALL succeed. It SHALL report that the account already exists, that nothing changed and that its password was not changed, and SHALL leave that account's password, name and sessions untouched. Deployment scripts may repeat this command on ordinary rollouts outside recovery. On mounted-file recovery targets they SHALL defer provisioning until recovery succeeds.
 
-Running the command for an address that belongs to any other account SHALL fail and change nothing. This covers an account holding the other role, a deactivated account, an invited account that has not completed sign-up, and an account without a password, such as one created through Google or GitHub.
+Running the command for an address that belongs to any other account SHALL fail and change nothing. This covers an account holding the other role, a deactivated account and an account without a password, such as one created through Google or GitHub.
 
 #### Scenario: Re-running provisioning on every deployment
 
-- **WHEN** an operator runs the same create command twice, with a different password the second time
+- **WHEN** an operator runs the same create command twice, with a different password the second time and both runs outside recovery
 - **THEN** the second run succeeds and reports that nothing changed and that the password was not changed
 - **AND** the account still signs in with the first password
 
@@ -408,23 +424,23 @@ Running the command for an address that belongs to any other account SHALL fail 
 
 #### Scenario: The address belongs to an invited account
 
-- **WHEN** an operator creates an account for an address that was invited and has not completed sign-up
-- **THEN** the command fails, and the account stays invited and without a password
+- **WHEN** a live workspace invitation link exists and an operator creates an account for an address that has no account
+- **THEN** the account is created, and the invitation stays live
 
 #### Scenario: The address belongs to an account without a password
 
 - **WHEN** an operator creates an administrator account for an address whose active administrator account signs in through Google or GitHub and has no password
 - **THEN** the command fails, and the account still has no password
 
-### Requirement: Creating an account from the host stays at host trust level and prints no secret
+### Requirement: Host-only account creation never prints a supplied password or password hash
 
 Creating an account without registration SHALL be available only to a caller who can already execute commands inside the running instance, the same trust level the console password reset requires. The instance SHALL NOT expose it over the network.
 
-The command's output and log lines SHALL NOT contain the password or its hash.
+The command SHALL never print a supplied password or any password hash. The only password it SHALL display is the one generated for a newly created account, under the one-time disclosure rule below.
 
 #### Scenario: Reading the command's output
 
-- **WHEN** an operator creates an account from the console, runs the same command again, and runs it once more with input it refuses
+- **WHEN** an operator creates an account with a supplied password, runs the same command again, and runs it once more with input it refuses
 - **THEN** none of the three outputs and no log line contains the password or a password hash
 
 ### Requirement: The console password reset refuses short passwords
@@ -565,7 +581,7 @@ Password sign-in SHALL report account deactivation only after successfully verif
 
 ### Requirement: Specific sign-in refusals remain behind existing attempt controls
 
-Human verification, when configured, and the existing limit of ten attempts per submitted address within a minute SHALL run before account-specific sign-in refusals. The controls SHALL count unknown addresses, incomplete registrations, accounts without passwords and incorrect passwords alike. Once the limit is reached, the response SHALL be 429 `rate_limited` without an account-specific reason.
+Human verification, when configured, and the existing limit of ten attempts per submitted address within a minute SHALL run before account-specific sign-in refusals. The controls SHALL count unknown addresses, accounts without passwords and incorrect passwords alike. Once the limit is reached, the response SHALL be 429 `rate_limited` without an account-specific reason.
 
 #### Scenario: Any refusal exhausts the address limit
 
@@ -576,3 +592,27 @@ Human verification, when configured, and the existing limit of ten attempts per 
 
 - **WHEN** a sign-in request fails the configured human-verification challenge
 - **THEN** it receives the human-verification refusal without an account-specific reason
+
+### Requirement: A generated account password is disclosed only on creation
+
+When the operator omits `--password` for a new account, the console SHALL generate a secure random 24-character password with lower and upper case letters, digits and special characters. It SHALL reveal the password once on success. A refusal or unchanged account SHALL yield no password. Passwords and hashes SHALL stay out of logs, audit events and telemetry.
+
+#### Scenario: A member receives a generated password
+
+- **WHEN** an operator creates a member without a password on an instance with a root administrator
+- **THEN** the password printed at creation works for that member and the audit log records creation without credentials
+
+#### Scenario: A deployment repeats an explicit role
+
+- **WHEN** an operator repeats creation without a password for the same active password-bearing user and matching explicit role
+- **THEN** the command reports success without generating, revealing or changing a password
+- **AND** the original credentials and sessions still work
+
+### Requirement: The host setup guide covers access without the UI
+
+The published password guide SHALL explain in every supported language how to create the first owner with `--role=admin`, specify a role for every user, supply an optional password and issue a token by an active user's email in Docker. It SHALL describe one-time output and token deletion in the user's profile.
+
+#### Scenario: An operator sets up a container from a script
+
+- **WHEN** the operator consults the account creation instructions
+- **THEN** they find both commands and learn that omitting `-t` sends only the token to stdout during issuance

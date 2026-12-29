@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	pgshared "databasus-backend/internal/engines/postgresql/shared"
 	"databasus-backend/internal/lib/cache"
 	"databasus-backend/internal/lib/clock"
 	"databasus-backend/internal/modules/backups/internal/download"
@@ -22,8 +23,9 @@ type Service struct {
 	store   *store
 	streams *download.UserStreams
 	*Writer
-	logger *slog.Logger
-	clock  clock.Source
+	runningStreams *RunningStreams
+	logger         *slog.Logger
+	clock          clock.Source
 }
 
 type Deps struct {
@@ -36,17 +38,20 @@ type Deps struct {
 
 func New(deps Deps) *Service {
 	return &Service{
-		store:   newStore(deps.Cache),
-		streams: deps.Streams,
-		Writer:  &Writer{storages: deps.Storages},
-		logger:  deps.Logger,
-		clock:   deps.Clock,
+		store:          newStore(deps.Cache),
+		streams:        deps.Streams,
+		Writer:         &Writer{storages: deps.Storages},
+		runningStreams: NewRunningStreams(),
+		logger:         deps.Logger,
+		clock:          deps.Clock,
 	}
 }
 
 type IssuedToken struct {
 	Token     string
 	ExpiresAt time.Time
+	// PostgresqlVersion is the major of the restore set's source cluster, which the restore runs.
+	PostgresqlVersion pgshared.Version
 }
 
 func (s *Service) IssueToken(ctx context.Context, subject Token) (IssuedToken, error) {
@@ -67,7 +72,7 @@ func (s *Service) IssueToken(ctx context.Context, subject Token) (IssuedToken, e
 		slog.Any("user_id", subject.UserID),
 	)
 
-	return IssuedToken{Token: token, ExpiresAt: expiresAt}, nil
+	return IssuedToken{Token: token, ExpiresAt: expiresAt, PostgresqlVersion: ""}, nil
 }
 
 // ValidateAndConsumeRestoreToken consumes a restore token, then acquires the user stream. The caller
@@ -105,6 +110,14 @@ func (s *Service) ValidateAndConsumeRestoreToken(
 	)
 
 	return restoreToken, userStream, nil
+}
+
+func (s *Service) RegisterRunningStream(databaseID uuid.UUID) func() {
+	return s.runningStreams.Register(databaseID)
+}
+
+func (s *Service) IsStreamRunning(databaseID uuid.UUID) bool {
+	return s.runningStreams.IsRunning(databaseID)
 }
 
 func (s *Service) refuseWhileStreamHeld(ctx context.Context, userID uuid.UUID) error {
